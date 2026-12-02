@@ -20,6 +20,7 @@ exclude_dirs = {
     "task_management_backend.egg-info",
     ".git",
     "logs",
+    "uploads",
 }
 exclude_extensions = {".pyc", ".pyo"}
 
