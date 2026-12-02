@@ -9,6 +9,7 @@ import {
   GripVertical,
   Info,
   Search,
+  User,
   UserPlus,
   X,
 } from "lucide-react";
@@ -219,7 +220,7 @@ export function OrgHierarchyTree({
       if (dragged.reports_to_id === null) {
         setFeedback({
           type: "info",
-          text: `${dragged.full_name} is already at the top level (reports to Owner/CEO).`,
+          text: `${dragged.full_name} is already at the top level (reports to Founder/CEO).`,
         });
         return;
       }
@@ -227,7 +228,7 @@ export function OrgHierarchyTree({
         employeeId: dragged.id,
         reportsToId: null,
         draggedName: dragged.full_name,
-        targetName: "Top Level (Reports to Owner/CEO)",
+        targetName: "Top Level (Reports to Founder/CEO)",
       });
       return;
     }
@@ -290,7 +291,7 @@ export function OrgHierarchyTree({
                 placeholder="Search person or title..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                className="w-48 pl-8 text-xs py-1.5"
+                className="w-full sm:w-48 pl-8 text-xs py-1.5"
               />
             </div>
             {onAddEmployeeClick && (
@@ -362,10 +363,10 @@ export function OrgHierarchyTree({
           <Crown size={17} className={dragOverTargetId === "top" ? "text-amber-700 animate-bounce" : "text-amber-500"} />
           <span className="text-xs font-semibold">
             {dragOverTargetId === "top"
-              ? `Release to make ${draggingNode?.full_name} Top-Level (Reports to Owner/Executive)`
+              ? `Release to make ${draggingNode?.full_name} Top-Level (Reports to Founder/Executive)`
               : draggingNode
               ? `Drop ${draggingNode.full_name} here to make Top-Level (No Manager)`
-              : "Top-Level Drop Zone: Drag and drop any employee here to report directly to Owner / CEO"}
+              : "Top-Level Drop Zone: Drag and drop any employee here to report directly to Founder / CEO"}
           </span>
         </div>
       )}
@@ -475,9 +476,16 @@ function TreeNodeCard({
     searchQuery &&
     (node.full_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
       (node.job_title && node.job_title.toLowerCase().includes(searchQuery.toLowerCase())) ||
-      (node.department_name && node.department_name.toLowerCase().includes(searchQuery.toLowerCase())));
+      (node.department_name && node.department_name.toLowerCase().includes(searchQuery.toLowerCase())) ||
+      (node.roles && node.roles.some((r) => r.toLowerCase().includes(searchQuery.toLowerCase()))));
 
   // Drag and drop states for this node
+  const { me } = useAuth();
+  const currentEmpId = me?.employee?.id;
+  const isCurrentUserOwner = Boolean(me?.roles?.includes("owner") || me?.roles?.includes("admin"));
+  const isCurrentUserCEO = Boolean(me?.roles?.includes("ceo"));
+  const isCurrentUserManager = Boolean(me?.roles?.includes("manager") && !isCurrentUserOwner && !isCurrentUserCEO);
+
   const isSelf = draggingNode?.id === node.id;
   const isCycle = draggingNode ? cycleForbiddenIds.has(node.id) : false;
   const isCurrentManager = draggingNode?.reports_to_id === node.id;
@@ -489,6 +497,27 @@ function TreeNodeCard({
   const isManager = roles.includes("manager");
   const isHead = roles.includes("department_head");
   const isSubHead = roles.includes("sub_head");
+
+  const displayTitle = useMemo(() => {
+    if (isOwner && (!node.job_title || node.job_title === "System Administrator" || node.job_title === "Owner")) {
+      return "Founder";
+    }
+    if (node.job_title && node.job_title.trim()) {
+      return node.job_title;
+    }
+    if (isOwner) return "Founder";
+    if (isCeo) return "Chief Executive Officer";
+    if (isManager) return "Operations Manager";
+    if (isHead) return "Department Head";
+    if (isSubHead) return "Department Sub-Head";
+    return "Team Member";
+  }, [node.job_title, isOwner, isCeo, isManager, isHead, isSubHead]);
+
+  // Manager (COO) can only drag/reassign employees below them (cannot move Owner, CEO, Admin, other Managers, or self)
+  const isNodeAboveOrEqual = isCurrentUserManager && (
+    isOwner || isCeo || isManager || roles.includes("admin") || node.id === currentEmpId
+  );
+  const canEditThisNode = canManage && !isNodeAboveOrEqual;
 
   // Border & background based on drag interaction
   let dragStyle = "bg-white border-slate-200/80 hover:border-indigo-300 hover:shadow-sm";
@@ -507,9 +536,9 @@ function TreeNodeCard({
   }
 
   return (
-    <div className={`space-y-2 ${depth > 0 ? "ml-6 border-l-2 border-slate-200/80 pl-4" : ""}`}>
+    <div className={`space-y-2 ${depth > 0 ? "ml-3 border-l-2 border-slate-200/80 pl-2.5 sm:ml-6 sm:pl-4" : ""}`}>
       <div
-        draggable={canManage && !isSelf}
+        draggable={canEditThisNode && !isSelf}
         onDragStart={(e) => onDragStart(e, node)}
         onDragEnd={onDragEnd}
         onDragOver={(e) => onDragOver(e, node.id)}
@@ -524,7 +553,7 @@ function TreeNodeCard({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             {/* Drag Handle Grip */}
-            {canManage && (
+            {canEditThisNode && (
               <div
                 className="cursor-grab active:cursor-grabbing text-slate-300 hover:text-indigo-600 p-0.5 rounded transition-colors"
                 title="Hold and drag to reassign reporting line"
@@ -547,36 +576,76 @@ function TreeNodeCard({
               <div className="w-7 text-center text-slate-300">·</div>
             )}
 
-            {/* Avatar */}
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-indigo-500 to-indigo-700 text-xs font-bold text-white shadow-sm">
+            {/* Avatar with Role Hierarchy Accent */}
+            <div
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white shadow-sm transition-transform ${
+                isOwner
+                  ? "bg-gradient-to-br from-amber-500 to-orange-600 ring-2 ring-amber-300/60"
+                  : isCeo
+                  ? "bg-gradient-to-br from-purple-600 to-indigo-600 ring-2 ring-purple-300/60"
+                  : isManager
+                  ? "bg-gradient-to-br from-indigo-600 to-blue-600 ring-2 ring-indigo-300/60"
+                  : isHead
+                  ? "bg-gradient-to-br from-blue-600 to-cyan-600"
+                  : isSubHead
+                  ? "bg-gradient-to-br from-teal-600 to-slate-600"
+                  : "bg-gradient-to-br from-slate-600 to-slate-800"
+              }`}
+              title={displayTitle}
+            >
               {initials(node.full_name)}
             </div>
 
-            <div>
+            <div className="min-w-0 flex-1">
+              {/* Highlighted Primary Section: Job Title & Role Badges */}
               <div className="flex flex-wrap items-center gap-2">
-                <span className="font-semibold text-slate-900 text-sm">{node.full_name}</span>
-                {node.employee_code && (
-                  <span className="text-[11px] font-mono text-slate-400">({node.employee_code})</span>
-                )}
-                {isOwner && <Badge tone="orange">Owner</Badge>}
+                <span className="font-bold text-slate-900 text-sm tracking-tight">
+                  {displayTitle}
+                </span>
+
+                {isOwner && <Badge tone="orange">Founder</Badge>}
                 {isCeo && <Badge tone="purple">CEO</Badge>}
                 {isManager && <Badge tone="indigo">Manager</Badge>}
                 {isHead && <Badge tone="blue">Head</Badge>}
                 {isSubHead && <Badge tone="grey">SubHead</Badge>}
+                {!isOwner && !isCeo && !isManager && !isHead && !isSubHead && (
+                  <span className="inline-flex items-center rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 ring-1 ring-inset ring-slate-200">
+                    Staff
+                  </span>
+                )}
+
+                {node.department_name && node.department_name !== "Unassigned" && (
+                  <span className="inline-flex items-center rounded-md bg-slate-100/90 px-2 py-0.5 text-[11px] font-medium text-slate-600 border border-slate-200/60">
+                    {node.department_name}
+                  </span>
+                )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 mt-0.5 text-xs text-slate-500">
-                <span className="font-medium text-slate-700">{node.job_title || "General Staff"}</span>
-                {node.department_name && (
+              {/* Smaller Secondary Section: Person Name, Code & Contact */}
+              <div className="flex flex-wrap items-center gap-1.5 mt-1 text-xs text-slate-500">
+                <span className="inline-flex items-center gap-1 font-medium text-slate-700 bg-slate-50 px-2 py-0.5 rounded border border-slate-200/60">
+                  <User size={12} className="text-slate-400 shrink-0" />
+                  <span>{node.full_name}</span>
+                </span>
+                {node.employee_code && (
+                  <span className="text-[11px] font-mono text-slate-400">
+                    ({node.employee_code})
+                  </span>
+                )}
+                {node.department_name === "Unassigned" && (
                   <>
-                    <span>•</span>
-                    <span className="text-slate-500">{node.department_name}</span>
+                    <span className="text-slate-300">•</span>
+                    <span className="text-amber-600/90 text-[11px] font-medium">
+                      Unassigned Dept
+                    </span>
                   </>
                 )}
                 {node.email && (
                   <>
-                    <span>•</span>
-                    <span className="text-slate-400">{node.email}</span>
+                    <span className="text-slate-300">•</span>
+                    <span className="truncate max-w-full text-[11px] text-slate-400 sm:max-w-[220px]">
+                      {node.email}
+                    </span>
                   </>
                 )}
               </div>
@@ -609,7 +678,7 @@ function TreeNodeCard({
               </span>
             )}
 
-            {canManage && (
+            {canEditThisNode && (
               <Button
                 variant="outline"
                 className="text-xs py-1 px-2.5 text-slate-700 hover:border-indigo-300 hover:text-indigo-600"
@@ -704,10 +773,10 @@ export function ChangeManagerModal({
               onChange={(e) => setReportsToId(e.target.value)}
               className="w-full text-sm font-medium"
             >
-              <option value="">None (Top Level / Direct to Owner or Executive)</option>
+              <option value="">None (Top Level / Direct to Founder or Executive)</option>
               {eligibleManagers.map((m) => (
                 <option key={m.id} value={m.id}>
-                  {m.full_name} {m.job_title ? `— ${m.job_title}` : ""} ({m.employee_code})
+                  {m.job_title ? `[${m.job_title}] ` : ""}{m.full_name} ({m.employee_code})
                 </option>
               ))}
             </Select>

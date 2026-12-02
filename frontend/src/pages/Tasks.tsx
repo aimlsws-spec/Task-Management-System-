@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { CheckCircle2 } from "lucide-react";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { Badge, Button, Card, Input, PageHeader, Select, Spinner } from "@/components/ui";
 import { EscalationBadge, fmtDay, OverdueBadge, PriorityChip, PRIORITY_OPTIONS, STATUS_OPTIONS, StatusBadge, type TaskPage, type Workload } from "@/components/task-ui";
 import { api } from "@/lib/api";
@@ -8,6 +9,8 @@ import { useAuth } from "@/lib/auth";
 export function Tasks() {
   const { me, can } = useAuth();
   const nav = useNavigate();
+  const loc = useLocation();
+  const stateBanner = (loc.state as { createdMessage?: string } | null)?.createdMessage;
   const [sp, setSp] = useSearchParams();
   const get = (k: string) => sp.get(k) ?? "";
   const set = (k: string, v: string) => {
@@ -44,24 +47,30 @@ export function Tasks() {
         subtitle={self ? "Most urgent first: overdue, then priority, then deadline." : "Everything in your scope, most urgent first."}
         actions={can("task.create") && can("task.assign") ? <Link to="/tasks/new"><Button>Assign task</Button></Link> : undefined}
       />
-      <div className="mb-4 flex flex-wrap items-center gap-3">
-        <Input className="sm:max-w-56" placeholder="Search tasks..." value={get("q")} onChange={(e) => set("q", e.target.value)} />
+      {stateBanner && (
+        <div className="mb-4 flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm font-medium text-emerald-900">
+          <CheckCircle2 size={16} className="shrink-0 text-emerald-600" />
+          <span>{stateBanner}</span>
+        </div>
+      )}
+      <div className="mb-4 flex flex-wrap items-center gap-2.5 sm:gap-3">
+        <Input className="w-full sm:max-w-56" placeholder="Search tasks..." value={get("q")} onChange={(e) => set("q", e.target.value)} />
         {companies.data && companies.data.length > 1 && (
-          <Select className="sm:max-w-44" value={get("company_id")} onChange={(e) => set("company_id", e.target.value)}>
+          <Select className="w-full sm:max-w-44" value={get("company_id")} onChange={(e) => set("company_id", e.target.value)}>
             <option value="">All companies</option>
             {companies.data.map((c) => <option key={c.id} value={c.id}>{c.name} ({c.code})</option>)}
           </Select>
         )}
-        <Select className="sm:max-w-40" value={get("status")} onChange={(e) => set("status", e.target.value)}>
+        <Select className="w-full sm:max-w-40" value={get("status")} onChange={(e) => set("status", e.target.value)}>
           <option value="">All statuses</option>
           {STATUS_OPTIONS.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
         </Select>
-        <Select className="sm:max-w-36" value={get("priority")} onChange={(e) => set("priority", e.target.value)}>
+        <Select className="w-full sm:max-w-36" value={get("priority")} onChange={(e) => set("priority", e.target.value)}>
           <option value="">All priorities</option>
           {PRIORITY_OPTIONS.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
         </Select>
         {isAssigner && (
-          <Select className="sm:max-w-48" value={get("assignee_id")} onChange={(e) => set("assignee_id", e.target.value)}>
+          <Select className="w-full sm:max-w-48" value={get("assignee_id")} onChange={(e) => set("assignee_id", e.target.value)}>
             <option value="">Everyone</option>
             {people.data?.map((p) => <option key={p.employee_id} value={p.employee_id}>{p.full_name}</option>)}
           </Select>
@@ -82,8 +91,8 @@ export function Tasks() {
                   </div>
                   <div className="text-xs text-slate-500">{t.task_no}{t.company ? ` · [${t.company.code || t.company.name}]` : ""} · by {t.assigned_by.full_name}{!self && <> · {t.assignee.full_name}</>}</div>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <StatusBadge status={t.status} />{t.is_overdue && <OverdueBadge />}{t.explanation_required && <Badge tone="red">Explanation needed</Badge>}{!self && <EscalationBadge level={t.escalation_level} />}
-                    <span className="ml-auto text-xs text-slate-600">Due {fmtDay(t.due_at, tz)}</span>
+                    <StatusBadge status={t.status} />{t.is_overdue && <OverdueBadge />}{(t.deadline_pending || !t.due_at) && <Badge tone="orange">Deadline needed</Badge>}{t.explanation_required && <Badge tone="red">Explanation needed</Badge>}{!self && <EscalationBadge level={t.escalation_level} />}
+                    <span className="ml-auto text-xs text-slate-600">{t.due_at ? `Due ${fmtDay(t.due_at, tz)}` : "Awaiting Head deadline"}</span>
                   </div>
                 </button>
               </li>
@@ -110,8 +119,8 @@ export function Tasks() {
                   </td>
                   {!self && <td className="p-3"><div>{t.assignee.full_name}</div><div className="text-xs text-slate-500">{t.assignee.job_title}</div></td>}
                   <td className="p-3"><PriorityChip priority={t.priority} /></td>
-                  <td className="p-3"><div className="flex flex-wrap gap-1"><StatusBadge status={t.status} />{t.is_overdue && <OverdueBadge />}{t.explanation_required && <Badge tone="red">Explanation needed</Badge>}{!self && <EscalationBadge level={t.escalation_level} />}</div></td>
-                  <td className="whitespace-nowrap p-3">{fmtDay(t.due_at, tz)}</td>
+                  <td className="p-3"><div className="flex flex-wrap gap-1"><StatusBadge status={t.status} />{t.is_overdue && <OverdueBadge />}{(t.deadline_pending || !t.due_at) && <Badge tone="orange">Deadline needed</Badge>}{t.explanation_required && <Badge tone="red">Explanation needed</Badge>}{!self && <EscalationBadge level={t.escalation_level} />}</div></td>
+                  <td className="whitespace-nowrap p-3">{t.due_at ? fmtDay(t.due_at, tz) : <span className="text-xs font-medium text-amber-700">Awaiting Head</span>}</td>
                 </tr>
               ))}
               {tasks.data?.items.length === 0 && <tr><td colSpan={5} className="p-8 text-center text-slate-500">No tasks match these filters.</td></tr>}

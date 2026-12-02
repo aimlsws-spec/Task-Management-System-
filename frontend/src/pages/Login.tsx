@@ -3,6 +3,7 @@ import { Link, Navigate, useNavigate } from "react-router-dom";
 import { AuthLayout } from "@/components/AuthLayout";
 import { Button, ErrorNote, Field, Input, PasswordInput } from "@/components/ui";
 import { OtpStep } from "@/components/OtpStep";
+import { ApiError } from "@/lib/api";
 import { useAuth, type OtpChallenge } from "@/lib/auth";
 
 export function Login() {
@@ -60,12 +61,31 @@ export function Login() {
           </label>
         </div>
         <ErrorNote error={error} />
+        {error instanceof ApiError && error.code === "USER_NOT_FOUND" && (
+          <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-900">
+            New user?{" "}
+            <Link to={`/signup?email=${encodeURIComponent(email.trim().toLowerCase())}`} className="font-semibold text-indigo-700 underline hover:text-indigo-800">
+              Create your account with {email.trim() || "this email"} →
+            </Link>
+          </div>
+        )}
+        {error instanceof ApiError && (error.code === "INCORRECT_PASSWORD" || error.code === "ACCOUNT_LOCKED") && (
+          <div className="text-right text-xs">
+            <Link to="/forgot-password" className="font-medium text-indigo-600 hover:underline">
+              Forgot your password? Reset it now →
+            </Link>
+          </div>
+        )}
         <Button type="submit" className="w-full py-2.5" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
         <div className="text-center text-sm">
           <Link to="/forgot-password" className="font-medium text-indigo-600 hover:underline">Forgot password?</Link>
         </div>
         <div className="border-t border-slate-100 pt-4 text-center text-sm text-slate-600">
           New to SeaWind? <Link to="/signup" className="font-medium text-indigo-600 hover:underline">Create your account</Link>
+        </div>
+        <div className="text-center text-sm text-slate-600">
+          Starting a new organisation?{" "}
+          <Link to="/founder-signup" className="font-medium text-amber-600 hover:underline">Register as Founder →</Link>
         </div>
       </form>}
     </AuthLayout>

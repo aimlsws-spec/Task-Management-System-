@@ -4,12 +4,14 @@ import { useState, useMemo, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { Badge, Button, Card, ErrorNote, Field, Input, PageHeader, PasswordInput, Select, Spinner } from "@/components/ui";
 import { PendingApprovalsCard } from "@/components/PendingApprovalsCard";
+import { DeadlineMissModal } from "@/components/DeadlineMissModal";
 import { api } from "@/lib/api";
 import { Can, useAuth } from "@/lib/auth";
 
 type Employee = {
   id: number; employee_code: string; full_name: string; email: string; job_title: string | null;
   department_id: number; company_id?: number; status: string; is_active: boolean; roles: string[]; reports_to_id: number | null;
+  missed_deadline_count?: number;
 };
 type Dept = { id: number; name: string; code: string; company_id?: number; is_active: boolean };
 type Company = { id: number; name: string; code: string };
@@ -27,6 +29,7 @@ export function Employees() {
   const [companyId, setCompanyId] = useState("");
   const [creating, setCreating] = useState(params.get("add") === "1");
   const [editing, setEditing] = useState<Employee | null>(null);
+  const [missEmpId, setMissEmpId] = useState<number | null>(null);
 
   const companies = useQuery({ queryKey: ["companies"], queryFn: () => api<Company[]>("/companies") });
   const depts = useQuery({ queryKey: ["departments"], queryFn: () => api<Dept[]>("/departments") });
@@ -97,14 +100,14 @@ export function Employees() {
         </div>
       )}
       <div className="mb-4 flex flex-wrap gap-3">
-        <Input className="max-w-xs" placeholder="Search name or code" value={q} onChange={(e) => setQ(e.target.value)} />
+        <Input className="w-full sm:max-w-xs" placeholder="Search name or code" value={q} onChange={(e) => setQ(e.target.value)} />
         {companies.data && companies.data.length > 1 && (
-          <Select className="max-w-xs" value={companyId} onChange={(e) => setCompanyId(e.target.value)}>
+          <Select className="w-full sm:max-w-xs" value={companyId} onChange={(e) => setCompanyId(e.target.value)}>
             <option value="">All companies</option>
             {companies.data.map((c) => <option key={c.id} value={c.id}>{c.name} ({c.code.toUpperCase()})</option>)}
           </Select>
         )}
-        <Select className="max-w-xs" value={dept} onChange={(e) => setDept(e.target.value)}>
+        <Select className="w-full sm:max-w-xs" value={dept} onChange={(e) => setDept(e.target.value)}>
           <option value="">All departments</option>
           {depts.data?.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
         </Select>
@@ -113,31 +116,69 @@ export function Employees() {
         {list.isLoading ? <Spinner /> : (
           <table className="w-full text-left text-sm">
             <thead className="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-500">
-              <tr><th className="p-3">Name</th><th className="p-3">Department</th><th className="p-3">Roles</th><th className="p-3">Reports to</th><th className="p-3">Status</th><th className="p-3" /></tr>
+              <tr><th className="p-3">Name</th><th className="p-3">Department</th><th className="p-3">Roles</th><th className="p-3">Reports to</th><th className="p-3">Missed</th><th className="p-3">Status</th><th className="p-3" /></tr>
             </thead>
             <tbody>
-              {list.data?.items.map((e) => (
-                <tr key={e.id} className="border-b border-slate-100 last:border-0 hover:bg-slate-50/80 transition-colors">
-                  <td className="p-3"><div className="font-medium text-slate-900">{e.full_name}</div><div className="text-xs text-slate-500">{e.employee_code} · {e.job_title ?? e.email}</div></td>
-                  <td className="p-3 text-slate-700">{deptName(e.department_id)}</td>
-                  <td className="p-3"><div className="flex flex-wrap gap-1">{e.roles.map((r) => <Badge key={r} tone={r === "owner" ? "orange" : r === "ceo" ? "purple" : r === "manager" ? "indigo" : "grey"}>{r.replace("_", " ")}</Badge>)}</div></td>
-                  <td className="p-3 text-slate-700">{e.reports_to_id ? byId.get(e.reports_to_id) ?? `#${e.reports_to_id}` : "—"}</td>
-                  <td className="p-3"><Badge tone={e.is_active ? "green" : "grey"}>{e.is_active ? e.status.replace("_", " ") : "inactive"}</Badge></td>
-                  <td className="p-3 text-right">
-                    {can("employee.manage") && e.is_active && (
-                      <Button variant="ghost" onClick={() => setEditing(e)}>Edit</Button>
-                    )}
-                    {can("employee.manage") && e.is_active && (
-                      <Button variant="ghost" className="text-red-600 hover:text-red-700" onClick={() => confirm(`Deactivate ${e.full_name}? They will be signed out immediately.`) && deactivate.mutate(e.id)}>Deactivate</Button>
-                    )}
-                  </td>
-                </tr>
-              ))}
+              {list.data?.items.map((e) => {
+                const isFounderRow = e.roles.includes("owner");
+                const isProtectedAccount = isFounderRow || e.roles.includes("admin");
+                const visibleRoles = isFounderRow ? ["owner"] : e.roles;
+                const displayName = isFounderRow && e.full_name === "Administrator" ? "Founder" : e.full_name;
+                const displayTitle = isFounderRow && e.job_title === "System Administrator" ? "Founder" : (e.job_title ?? e.email);
+                const missCount = e.missed_deadline_count ?? 0;
+                return (
+                  <tr key={e.id} className="border-b border-slate-100 last:border-0 hover:bg-slate-50/80 transition-colors">
+                    <td className="p-3"><div className="font-medium text-slate-900">{displayName}</div><div className="text-xs text-slate-500">{e.employee_code} · {displayTitle}</div></td>
+                    <td className="p-3 text-slate-700">{deptName(e.department_id)}</td>
+                    <td className="p-3"><div className="flex flex-wrap gap-1">{visibleRoles.map((r) => <Badge key={r} tone={r === "owner" ? "orange" : r === "ceo" ? "purple" : r === "manager" ? "indigo" : "grey"}>{r === "owner" ? "Founder" : r.replace("_", " ")}</Badge>)}</div></td>
+                    <td className="p-3 text-slate-700">{e.reports_to_id ? byId.get(e.reports_to_id) ?? `#${e.reports_to_id}` : "—"}</td>
+                    <td className="p-3">
+                      {isProtectedAccount ? (
+                        <span className="text-xs text-slate-400">—</span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setMissEmpId(e.id)}
+                          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-semibold transition-colors ${
+                            missCount > 0
+                              ? "border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
+                              : "border-slate-200 bg-slate-50 text-slate-500 hover:bg-slate-100"
+                          }`}
+                          title="Click to inspect missed deadline reasons and reassignments"
+                        >
+                          ×{missCount}
+                        </button>
+                      )}
+                    </td>
+                    <td className="p-3"><Badge tone={e.is_active ? "green" : "grey"}>{e.is_active ? e.status.replace("_", " ") : "inactive"}</Badge></td>
+                    <td className="p-3 text-right">
+                      {isProtectedAccount ? (
+                        <span className="text-[11px] font-medium text-slate-400">Protected</span>
+                      ) : (
+                        <>
+                          {can("employee.manage") && e.is_active && (
+                            <Button variant="ghost" onClick={() => setEditing(e)}>Edit</Button>
+                          )}
+                          {can("employee.manage") && e.is_active && (
+                            <Button variant="ghost" className="text-red-600 hover:text-red-700" onClick={() => confirm(`Deactivate ${e.full_name}? They will be signed out immediately.`) && deactivate.mutate(e.id)}>Deactivate</Button>
+                          )}
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}
       </Card>
       <ErrorNote error={list.error ?? deactivate.error} />
+      {missEmpId !== null && (
+        <DeadlineMissModal
+          employeeId={missEmpId}
+          onClose={() => setMissEmpId(null)}
+        />
+      )}
     </>
   );
 }
@@ -182,7 +223,7 @@ function EditEmployee({ emp, depts, employees, isCeo, onClose, onDone }: { emp: 
         </Field>
         <Field label="Role">
           <Select value={f.role} onChange={set("role")}>
-            {[...new Set([...allowedRoles, f.role])].map((r) => <option key={r} value={r}>{r.replace("_", " ")}</option>)}
+            {[...new Set([...allowedRoles, f.role])].map((r) => <option key={r} value={r}>{r === "owner" ? "Founder" : r.replace("_", " ")}</option>)}
           </Select>
         </Field>
         <Field label="Reports to">
@@ -265,7 +306,7 @@ export function CreateEmployee({ depts, employees, companies, isCeo, onDone }: {
         <Field label="Job title"><Input value={f.job_title} onChange={set("job_title")} placeholder="e.g. Senior Backend Engineer" /></Field>
         <Field label="Role to Assign">
           <Select value={f.role} onChange={set("role")}>
-            {allowedRoles.map((r) => <option key={r} value={r}>{r.replace("_", " ")}</option>)}
+            {allowedRoles.map((r) => <option key={r} value={r}>{r === "owner" ? "Founder" : r.replace("_", " ")}</option>)}
           </Select>
         </Field>
         <Field label="Reports to (Manager)">

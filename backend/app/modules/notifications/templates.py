@@ -36,6 +36,10 @@ EVENT_LABELS: dict[str, str] = {
     "TASK_QA_APPROVED": "QA passed the work and confirmed the bugs are solved",
     "DELAY_RELEASED": "A delay explanation is approved and shared with leadership", "TASK_OWNERSHIP_TAKEN": "A Department Head takes ownership of a task",
     "EMPLOYEE_JOIN_REQUEST": "A new person requests to join the company",
+    "TASK_DEADLINE_NEEDED": "Head needs to set a task deadline",
+    "TASK_DEADLINE_SET": "Head set the initial deadline on a task",
+    "PROJECT_DEADLINE_NEEDED": "Head needs to set a project deadline",
+    "PROJECT_DEADLINE_SET": "Head set the initial deadline on a project",
 }
 
 
@@ -88,6 +92,14 @@ def render(event_type: str, c: SimpleNamespace) -> tuple[str, str]:
         "PROJECT_HEAD_NAMED": (f"You head the project {_c(a, 'project')}", f"{who} made you the head of {_c(a, 'project')}. You will be told about its tasks and approve finished work before it goes to the CEO/Owner.{_pfacts(a)}"),
         "PROJECT_MEMBER_ADDED": (f"Added to project {_c(a, 'project')}", f"{who} added you to the team of {_c(a, 'project')}. Tasks for this project will appear in your list.{_pfacts(a)}"),
         "PROJECT_CREATED": (f"New project: {_c(a, 'project')}", f"{who} created the project {_c(a, 'project')}.{_pfacts(a)}\n\nHead: {_c(a, 'head', 'none')}\nQA: {_c(a, 'qa', 'none')}\nTeam: {_c(a, 'team', 'not chosen yet')}"),
+        "PROJECT_DEADLINE_NEEDED": (
+            f"Set deadline for project: {_c(a, 'project')}",
+            f"{who} created project {_c(a, 'project')} without a deadline. As the responsible Head, please open the project and set the deadline so the team can receive and begin work.{_pfacts(a)}",
+        ),
+        "PROJECT_DEADLINE_SET": (
+            f"Project deadline set: {_c(a, 'project')}",
+            f"{who} set the deadline ({_c(a, 'ends_on')}) for project {_c(a, 'project')}. The project is now active for the assigned team.",
+        ),
         "PROJECT_DEADLINE_TOMORROW": (f"Project due tomorrow: {_c(a, 'project')}", f"The deadline of the project {_c(a, 'project')} is tomorrow.{_pfacts(a)}"),
         "PROJECT_DEADLINE_TODAY": (f"Project due today: {_c(a, 'project')}", f"The deadline of the project {_c(a, 'project')} is today.{_pfacts(a)}"),
         "PROJECT_DEADLINE_3H": (f"Project due in 3 hours: {_c(a, 'project')}", f"The deadline of the project {_c(a, 'project')} is in 3 hours (today at 6:30 PM / EOD). Please ensure all pending tasks are completed and submitted.{_pfacts(a)}"),
@@ -111,6 +123,14 @@ def render(event_type: str, c: SimpleNamespace) -> tuple[str, str]:
             f"{_c(a, 'name')} ({_c(a, 'email')}) joined as {_c(a, 'role')}." if not a.get("needs_onboarding", _c(a, "role", "Employee") == "Employee") else f"{_c(a, 'name')} ({_c(a, 'email')}) just signed up and will choose their department next.",
         ),
         "TASK_CREATED": (f"New task: {c.title}", f"{who} assigned {t} to {c.assignee}. Priority {c.priority}, due {c.due}."),
+        "TASK_DEADLINE_NEEDED": (
+            f"Set deadline for task: {c.title}",
+            f"{who} assigned {t} (for {c.assignee}) without a deadline. As the responsible Head, please open the task and set the deadline — {c.assignee} will receive the task as soon as you set the deadline.",
+        ),
+        "TASK_DEADLINE_SET": (
+            f"Task deadline set: {c.title}",
+            f"{who} set the deadline ({c.due}) for {t}. {c.assignee} has now received the task.",
+        ),
         "TASK_REASSIGNED": (f"Task reassigned: {c.title}", f"{t} now belongs to {c.assignee}. {_c(a, 'reason')}".strip()),
         "TASK_ACKNOWLEDGED": (f"Acknowledged: {c.title}", f"{who} acknowledged {t}."),
         "TASK_STARTED": (f"Work started: {c.title}", f"{who} started working on {t}."),
@@ -125,7 +145,14 @@ def render(event_type: str, c: SimpleNamespace) -> tuple[str, str]:
         "TASK_VERIFIED": (f"Verified: {c.title}", f"{who} verified {t}."),
         "TASK_REVERTED": (f"Reverted: {c.title}", f"{who} sent {t} back for rework ({_c(a, 'reason_code').replace('_', ' ')}). {_c(a, 'reason')}" + (f"\n\nBug sheet: {a['bug_sheet_url']}" if a.get("bug_sheet_url") else "").strip()),
         "TASK_CANCELLED": (f"Cancelled: {c.title}", f"{who} cancelled {t}. {_c(a, 'reason')}".strip()),
-        "TASK_DEADLINE_CHANGED": (f"Deadline changed: {c.title}", f"{who} changed the deadline of {t} to {c.due_after}. Reason: {_c(a, 'reason')}"),
+        "TASK_DEADLINE_CHANGED": (
+            f"New Deadline Assigned: {c.title} ({c.task_no})",
+            f"New deadline date {c.due_after} is provided to {c.assignee} from {who} for task {t}."
+            + (f"\n\nPrevious deadline: {c.due_before}" if getattr(c, "due_before", "") else "")
+            + f"\nNew deadline: {c.due_after}"
+            + (f"\nEmployee delay reason: {a['delay_reason']}" if a.get("delay_reason") else "")
+            + (f"\nNote: {_c(a, 'reason')}" if a.get("reason") else ""),
+        ),
         "EXTENSION_REQUESTED": (f"Extension requested: {c.title}", f"{who} asked for more time on {t}. {_c(a, 'reason')}".strip()),
         "EXTENSION_DECIDED": (f"Extension {_c(a, 'decision')}: {c.title}", f"{who} {_c(a, 'decision')} your request for more time on {t}. {_c(a, 'note')}".strip()),
         "DELAY_EXPLANATION_SUBMITTED": (f"Delay explained: {c.title}", f"{who} explained why {t} is late: {_c(a, 'reason')}"),
@@ -162,11 +189,16 @@ def render(event_type: str, c: SimpleNamespace) -> tuple[str, str]:
 
 
 def email_bodies(title: str, body: str, link: str, urgent: bool, cta: str = "Open the task") -> tuple[str, str]:
-    try:
-        s = get_settings()
-        base_url = s.app_base_url.rstrip("/")
-    except Exception:
-        base_url = "https://tksf.seawind.co.in"
+    if link and link.startswith(("http://", "https://")):
+        from urllib.parse import urlparse
+        p = urlparse(link)
+        base_url = f"{p.scheme}://{p.netloc}".rstrip("/")
+    else:
+        try:
+            s = get_settings()
+            base_url = s.app_base_url.rstrip("/")
+        except Exception:
+            base_url = "http://localhost:5173"
     base_display = base_url.replace("https://", "").replace("http://", "")
     logo_url = "cid:seawind_logo"
 

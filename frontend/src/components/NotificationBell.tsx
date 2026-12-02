@@ -1,8 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bell } from "lucide-react";
+import { Bell, Volume2, VolumeX } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api, ApiError } from "@/lib/api";
+import {
+  isNotificationSoundEnabled,
+  playNotificationChime,
+  registerSoundUnlock,
+  setNotificationSoundEnabled,
+} from "@/lib/notificationSound";
 import { cn } from "@/lib/utils";
 
 const POLL_MS = 4_000; // unread-count poll: every 4 seconds
@@ -22,7 +28,9 @@ export function NotificationBell() {
   const qc = useQueryClient();
   const nav = useNavigate();
   const [open, setOpen] = useState(false);
+  const [soundOn, setSoundOn] = useState(isNotificationSoundEnabled);
   const box = useRef<HTMLDivElement>(null);
+  const prevUnread = useRef<number | null>(null);
   // The unread count is polled over plain REST (no WebSocket). One query = one timer, however many components read it.
   // The bell only exists while someone is signed in, so polling stops by itself on logout; it also stops after a 401
   // (the session ended and could not be refreshed), and it backs off after other errors instead of hammering the server.
@@ -41,6 +49,37 @@ export function NotificationBell() {
   const readAll = useMutation({ mutationFn: () => api("/notifications/read-all", { method: "POST" }), onSuccess: refresh });
   const unread = count.data?.unread ?? 0;
 
+  useEffect(() => registerSoundUnlock(), []);
+
+  useEffect(() => {
+    const sync = (e: Event) => {
+      const ce = e as CustomEvent<boolean>;
+      if (typeof ce.detail === "boolean") setSoundOn(ce.detail);
+      else setSoundOn(isNotificationSoundEnabled());
+    };
+    window.addEventListener("tms:sound-pref", sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener("tms:sound-pref", sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (count.data === undefined) return;
+    if (prevUnread.current !== null && unread > prevUnread.current) {
+      playNotificationChime();
+    }
+    prevUnread.current = unread;
+  }, [count.data, unread]);
+
+  const toggleSound = () => {
+    const next = !soundOn;
+    setSoundOn(next);
+    setNotificationSoundEnabled(next);
+    if (next) playNotificationChime({ force: true });
+  };
+
   useEffect(() => {
     const close = (e: MouseEvent) => { if (box.current && !box.current.contains(e.target as Node)) setOpen(false); };
     document.addEventListener("mousedown", close);
@@ -54,10 +93,22 @@ export function NotificationBell() {
         {unread > 0 && <span className="absolute -right-0.5 -top-0.5 min-w-5 rounded-full bg-red-600 px-1 text-center text-[11px] font-semibold leading-5 text-white">{unread > 99 ? "99+" : unread}</span>}
       </button>
       {open && (
-        <div className="pop-in absolute right-0 z-50 mt-2 w-96 max-w-[92vw] overflow-hidden rounded-xl border border-hairline bg-white shadow-pop">
+        <div className="pop-in absolute right-0 z-50 mt-2 w-[min(24rem,calc(100vw-1.5rem))] overflow-hidden rounded-xl border border-hairline bg-white shadow-pop">
           <div className="flex items-center justify-between border-b border-slate-100 px-4 py-2.5">
             <span className="text-sm font-semibold">Notifications</span>
-            <button className="text-xs text-indigo-600 hover:underline disabled:opacity-40" disabled={unread === 0} onClick={() => readAll.mutate()}>Mark all read</button>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={toggleSound}
+                title={soundOn ? "Mute notification sound" : "Unmute notification sound"}
+                aria-label={soundOn ? "Mute notification sound" : "Unmute notification sound"}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-slate-500 hover:bg-slate-100 hover:text-slate-800 cursor-pointer"
+              >
+                {soundOn ? <Volume2 size={14} className="text-indigo-600" /> : <VolumeX size={14} className="text-slate-400" />}
+                <span>{soundOn ? "Sound on" : "Muted"}</span>
+              </button>
+              <button className="text-xs text-indigo-600 hover:underline disabled:opacity-40" disabled={unread === 0} onClick={() => readAll.mutate()}>Mark all read</button>
+            </div>
           </div>
           <ul className="max-h-96 divide-y divide-slate-100 overflow-y-auto">
             {latest.data?.items.map((n) => (

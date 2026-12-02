@@ -6,8 +6,8 @@ This package contains the complete production-ready backend for the SeaWind Task
 
 ## 1. System Requirements
 
-* **Operating System:** Linux (Ubuntu 20.04/22.04/24.04, Debian 11/12, CentOS/RHEL/AlmaLinux), Windows Server, or cPanel with Python Selector.
-* **Python:** Python **3.12** or **3.13** (64-bit recommended).
+* **Operating System:** cPanel Shared Hosting with **Setup Python App** (Phusion Passenger, no Docker required) or Linux (Ubuntu/Debian/AlmaLinux).
+* **Python:** Python **3.12.16** (or any **3.12.x** / **3.13.x**).
 * **Database:** **MySQL 8.0+** (or MariaDB 10.6+). MySQL 8 is the primary supported database engine.
 * **Network Ports:** Port 8000 (or whichever custom port or reverse proxy port you assign, e.g. Nginx proxy to port 8000).
 
@@ -162,21 +162,25 @@ server {
 
 ---
 
-### Option B: cPanel / Shared Hosting (Phusion Passenger)
+### Option B: cPanel / Shared Hosting (Phusion Passenger — Recommended)
 1. In cPanel, navigate to **Setup Python App**.
-2. Click **Create Application**:
-   * **Python version:** Select **3.12**
+2. Click **Create Application** (or edit the existing Version 1 Part 1 app):
+   * **Python version:** Select **3.12.16** (3.12)
    * **Application root:** `tms-backend` (path where backend folder is located)
-   * **Application URL:** domain/subdomain or sub-path
+   * **Application URL:** your backend subdomain (e.g. `api.yourdomain.com`)
    * **Application startup file:** `passenger_wsgi.py`
    * **Application Entry point:** `application`
-3. Click **Create**.
-4. Install dependencies via cPanel UI or SSH:
+3. Click **Create** (or **Save**).
+4. Install exact pinned dependencies via **cPanel Python Package Manager** (`Run Pip Install` on `requirements-cpanel.txt`) or SSH:
    ```bash
    source /home/username/virtualenv/tms-backend/3.12/bin/activate
    pip install -r requirements-cpanel.txt
    ```
-5. Restart the Python application from the cPanel interface.
+5. Database upgrade / clean import:
+   * **Upgrading from Version 1 Part 1:** run `alembic upgrade head` (applies `0023` → `0031`).
+   * **Fresh DB setup:** import `tms_db_dump.sql` (priority-only tables, no `PRIMARY KEY` / `FOREIGN KEY` constraints), then sign up the first Founder at `/founder-signup` on the frontend subdomain.
+6. Frontend subdomain: extract `tms-frontend-dist.zip` into the frontend subdomain document root and set `window.__TMS_CONFIG__ = { apiBase: "https://your-backend-subdomain" };` in `config.js`.
+7. Restart the Python application from the cPanel interface.
 
 ---
 

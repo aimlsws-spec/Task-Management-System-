@@ -3,6 +3,9 @@ welcome). They are queued like every other email (retries, log, Admin page) and 
 No password is ever put in an email."""
 
 import logging
+from urllib.parse import quote_plus, urlparse
+
+from fastapi import Request
 from sqlalchemy.orm import Session
 
 from app.core import clock
@@ -13,8 +16,29 @@ from app.modules.notifications.models import EmailLog
 log = logging.getLogger("tms.notifications.direct")
 
 
-def _queue(db: Session, to_email: str, to_user_id: int | None, subject: str, body: str, path: str, cta: str) -> None:
-    base = get_settings().app_base_url.rstrip("/")
+def _base_url(request: Request | None = None) -> str:
+    if request:
+        origin = request.headers.get("origin")
+        if origin and origin.startswith(("http://", "https://")):
+            return origin.rstrip("/")
+        referer = request.headers.get("referer")
+        if referer and referer.startswith(("http://", "https://")):
+            p = urlparse(referer)
+            return f"{p.scheme}://{p.netloc}".rstrip("/")
+    return get_settings().app_base_url.rstrip("/")
+
+
+def _queue(
+    db: Session,
+    to_email: str,
+    to_user_id: int | None,
+    subject: str,
+    body: str,
+    path: str,
+    cta: str,
+    request: Request | None = None,
+) -> None:
+    base = _base_url(request)
     title = subject.removeprefix("[SeaWind] ")
     text, html = templates.email_bodies(title, body, base + path, False, cta)
     row = EmailLog(to_user_id=to_user_id, to_email=to_email, subject=subject[:255], body_text=text, body_html=html, urgent=True,
@@ -41,6 +65,7 @@ def invitation(
     user_id: int | None,
     company_name: str | None = None,
     dept_name: str | None = None,
+    request: Request | None = None,
 ) -> None:
     team_suffix = f" at {company_name}" if company_name else ""
     dept_suffix = f" in the {dept_name} department" if dept_name else ""
@@ -53,6 +78,7 @@ def invitation(
             f"The administrator made you {role_name}{team_suffix}{dept_suffix}. Sign in again to use your new access.",
             "/login",
             "Sign in",
+            request=request,
         )
     else:
         _queue(
@@ -62,8 +88,9 @@ def invitation(
             f"[SeaWind] You are invited to join{team_suffix} as {role_name}",
             f"You have been invited to join{team_suffix} as {role_name}{dept_suffix}. "
             f"Create your account with this email address ({email}) and your profile and access will be set up automatically.",
-            "/signup",
+            f"/signup?email={quote_plus(email)}",
             "Create your account",
+            request=request,
         )
 
 

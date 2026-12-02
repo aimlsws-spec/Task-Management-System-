@@ -1,9 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Clock, Pause, Play, Plus, Square, Trash2 } from "lucide-react";
 import { useRef, useMemo, useState, type ReactNode } from "react";
-import { Link, useLocation, useParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { Badge, Button, Card, ErrorNote, Field, Input, PageHeader, Select, Spinner } from "@/components/ui";
 import { ACTION_LABEL, fmtDateTime, fmtDay, fmtDuration, OverdueBadge, PriorityChip, PRIORITY_OPTIONS, statusLabel, StatusBadge, type Task, type Workload } from "@/components/task-ui";
 import { useEmployees } from "@/pages/Projects";
+import { VoiceNoteInput, VoiceNoteList } from "@/components/VoiceNoteInput";
+import { ManualTimeForm } from "@/components/ManualTimeForm";
 import { api, ApiError, apiDownload, apiUpload } from "@/lib/api";
 import { ChangeDeadlinePanel, DeadlineCard, DelayGate, DelaySection, ExplainPanel, OverdueBanner, RequestExtensionPanel, ReviewDelayPanel } from "@/components/TaskAccountability";
 import { useAuth } from "@/lib/auth";
@@ -19,9 +22,10 @@ function describe(e: Event, people: Map<number, string>) {
   const a = e.after ?? {}, b = e.before ?? {};
   switch (e.action) {
     case "TASK_CREATED": return `Assigned to ${people.get(Number(a.assignee_id)) ?? `#${a.assignee_id}`} · priority ${a.priority}`;
-    case "TASK_REASSIGNED": return `${people.get(Number(b.assignee_id)) ?? "previous owner"} → ${people.get(Number(a.assignee_id)) ?? `#${a.assignee_id}`}${a.reason ? ` · ${a.reason}` : ""}`;
+    case "TASK_REASSIGNED": return `${people.get(Number(b.assignee_id)) ?? "previous assignee"} → ${people.get(Number(a.assignee_id)) ?? `#${a.assignee_id}`}${a.reason ? ` · ${a.reason}` : ""}`;
     case "TASK_PRIORITY_CHANGED": return `${b.priority} → ${a.priority}${a.reason ? ` · ${a.reason}` : ""}`;
     case "TASK_CANCELLED": case "TASK_ON_HOLD": return String(a.reason ?? "");
+    case "TASK_DEADLINE_SET": return `Set by ${a.set_by ?? "Head"}`;
     case "TASK_UPDATED": return Object.keys(a).map((k) => k.replace("_", " ")).join(", ");
     case "TASK_ATTACHMENT_ADDED": return String(a.name ?? "");
     case "TASK_PROGRESS": return `${b.progress_pct}% → ${a.progress_pct}% · ${a.note}`;
@@ -35,6 +39,7 @@ function describe(e: Event, people: Map<number, string>) {
 
 export function TaskDetail() {
   const { id } = useParams();
+  const nav = useNavigate();
   const qc = useQueryClient();
   const { me } = useAuth();
   const tz = me?.user.timezone;
@@ -42,6 +47,9 @@ export function TaskDetail() {
   const warnings: string[] = (location.state as { warnings?: string[] } | null)?.warnings ?? [];
   const created = (location.state as { created?: boolean } | null)?.created;
   const [panel, setPanel] = useState<Panel>(null);
+  const [initialDueDate, setInitialDueDate] = useState("");
+  const [initialDueReason, setInitialDueReason] = useState("");
+  const [showManualTime, setShowManualTime] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const task = useQuery({ queryKey: ["task", id], queryFn: () => api<Task>(`/tasks/${id}`), refetchInterval: 5000 });
@@ -56,7 +64,7 @@ export function TaskDetail() {
   if (t) { names.set(t.assignee.id, t.assignee.full_name); names.set(t.assigned_by.id, t.assigned_by.full_name); }
 
   const refresh = () => {
-    for (const k of ["task", "tasks", "workload", "time"]) qc.invalidateQueries({ queryKey: [k] });
+    for (const k of ["task", "tasks", "workload", "time", "blockers", "dashboard"]) qc.invalidateQueries({ queryKey: [k] });
     setPanel(null);
   };
   const act = useMutation({
@@ -67,6 +75,17 @@ export function TaskDetail() {
     onError: (e) => { if (e instanceof ApiError && e.code === "DELAY_EXPLANATION_REQUIRED") refresh(); },
   });
   const upload = useMutation({ mutationFn: (f: File) => apiUpload(`/tasks/${id}/attachments`, f), onSuccess: refresh });
+  const deleteManual = useMutation({
+    mutationFn: (logId: number) => api(`/time/logs/${logId}`, { method: "DELETE" }),
+    onSuccess: refresh,
+  });
+  const deleteTask = useMutation({
+    mutationFn: () => api(`/tasks/${id}`, { method: "DELETE" }),
+    onSuccess: () => {
+      for (const k of ["tasks", "projects", "workload", "time"]) qc.invalidateQueries({ queryKey: [k] });
+      nav("/tasks");
+    },
+  });
   const post = (path: string, body?: unknown) => act.mutate({ path, body });
   const reviewDelay = useMutation({
     mutationFn: (b: Record<string, unknown>) => api(`/delay-reasons/${task.data!.delay!.items[0].id}/review`, { body: b }),
@@ -92,8 +111,10 @@ export function TaskDetail() {
         title={t.title}
         subtitle={`${t.task_no} · assigned by ${t.assigned_by.full_name} on ${fmtDay(t.assigned_at, tz)}`}
         actions={
-          <div className="flex flex-wrap justify-end gap-2">
-            {can("start") && <Button onClick={() => post("/start", {})}>Start work</Button>}
+          <div className="flex flex-wrap justify-start gap-2 sm:justify-end">
+            {can("start") && <Button onClick={() => post("/start", {})}><Play size={14} /> Start</Button>}
+            {can("pause") && <Button variant="outline" onClick={() => post("/pause", {})}><Pause size={14} /> Pause</Button>}
+            {can("stop") && <Button variant="outline" onClick={() => post("/stop", {})}><Square size={14} /> End</Button>}
             {can("progress") && <Button variant="outline" onClick={() => toggle("progress")}>Update progress</Button>}
             {can("complete") && <Button onClick={() => toggle("finish")}>Mark complete</Button>}
             {!can("complete") && can("submit_for_review") && <Button onClick={() => toggle("finish")}>Submit for review</Button>}
@@ -103,11 +124,25 @@ export function TaskDetail() {
             {can("review") && <Button onClick={() => toggle("review")}>{t.review_stage === "qa" ? "Test: report bugs or pass" : t.review_stage === "head" ? "Approve work" : "Review"}</Button>}
             {can("verify") && <Button variant="outline" onClick={() => post("/verify", {})}>Verify</Button>}
             {can("revert") && <Button variant="danger" onClick={() => toggle("revert")}>Revert</Button>}
-            {isLeadership && can("edit") && <Button variant="outline" onClick={() => toggle("edit")}>Edit</Button>}
+            {can("edit") && <Button variant="outline" onClick={() => toggle("edit")}>Edit</Button>}
             {!isOwner && can("reassign") && <Button variant="outline" onClick={() => toggle("reassign")}>Transfer task</Button>}
-            {can("submit_to_owner") && <Button className="bg-indigo-600 hover:bg-indigo-700 text-white" onClick={() => toggle("submit_to_owner")}>Complete & Submit to Owner</Button>}
+            {can("submit_to_owner") && <Button className="bg-indigo-600 hover:bg-indigo-700 text-white" onClick={() => toggle("submit_to_owner")}>Complete & Submit to Founder</Button>}
             {can("change_priority") && <Button variant="outline" onClick={() => toggle("priority")}>Priority</Button>}
             {isLeadership && can("cancel") && <Button variant="danger" onClick={() => toggle("cancel")}>Cancel task</Button>}
+            {can("delete") && (
+              <Button
+                variant="outline"
+                className="text-red-600 hover:bg-red-50 hover:border-red-300"
+                disabled={deleteTask.isPending}
+                onClick={() => {
+                  if (confirm(`Are you sure you want to permanently delete task "${t.title}" (${t.task_no})?`)) {
+                    deleteTask.mutate();
+                  }
+                }}
+              >
+                <Trash2 size={14} /> Delete task
+              </Button>
+            )}
             {can("explain_delay") && !dl?.required && <Button variant="outline" onClick={() => toggle("explain")}>Delay update</Button>}
             {can("review_delay") && <Button onClick={() => toggle("review_delay")}>Decide on delay</Button>}
           </div>
@@ -120,6 +155,7 @@ export function TaskDetail() {
           </span>
         )}
         <StatusBadge status={t.status} /><PriorityChip priority={t.priority} />{t.is_overdue && <OverdueBadge />}
+        {(t.deadline_pending || !t.due_at) && <Badge tone="orange">Awaiting Head deadline</Badge>}
         {t.requires_review && !t.review_stage && <Badge tone="purple">Review required</Badge>}
         {t.status === "under_review" && t.review_stage === "qa" && (
           <Badge tone="purple">
@@ -142,13 +178,51 @@ export function TaskDetail() {
         ) : t.qa && !t.review_stage ? (
           <Badge tone="grey">QA: {t.qa.full_name}</Badge>
         ) : null}
-        {t.status === "under_review" && t.review_stage === "leadership" && <Badge tone="purple">Waiting for CEO / Owner review</Badge>}
+        {t.status === "under_review" && t.review_stage === "leadership" && <Badge tone="purple">Waiting for CEO / Founder review</Badge>}
         {t.project_id && <Link to={`/projects/${t.project_id}`} className="text-xs font-medium text-indigo-600 hover:underline">Project: {t.project ?? "open"}</Link>}
         {t.verified_at && <Badge tone="green">Verified</Badge>}
         {(t.revert_count ?? 0) > 0 && <Badge tone="orange">Reworked ×{t.revert_count}</Badge>}
       </div>
 
-      <ErrorNote error={act.error ?? upload.error} />
+      <ErrorNote error={act.error ?? upload.error ?? deleteManual.error ?? deleteTask.error} />
+      {act.error instanceof ApiError && act.error.code === "TIMER_ALREADY_ACTIVE" && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
+          <span>Another timer is currently running. Switch your active timer to this task?</span>
+          <Button variant="outline" className="py-1 text-xs" onClick={() => post("/start", { switch: true })}>Switch Timer Here</Button>
+        </div>
+      )}
+
+      {(t.deadline_pending || !t.due_at) && (
+        <Card className="mb-4 border-amber-300 bg-amber-50/80 p-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-amber-950">Deadline pending — Task held for {t.assignee.full_name}</h2>
+              <p className="mt-1 text-xs text-amber-900">
+                {can("set_deadline")
+                  ? `Set the deadline below to release this task to ${t.assignee.full_name}. Until then, it will not appear in their task list.`
+                  : `Created without a deadline. Waiting for the responsible Head to set the deadline before ${t.assignee.full_name} receives it.`}
+              </p>
+            </div>
+          </div>
+          {can("set_deadline") && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                post("/set-deadline", { due_date: initialDueDate, reason: initialDueReason });
+              }}
+              className="mt-3 grid gap-3 sm:grid-cols-[12rem_1fr_auto] items-end"
+            >
+              <Field label="Deadline date *">
+                <Input required type="date" min={new Date().toISOString().slice(0, 10)} value={initialDueDate} onChange={(e) => setInitialDueDate(e.target.value)} className="bg-white" />
+              </Field>
+              <Field label="Note for assignee / creator (optional)">
+                <Input placeholder="e.g. Prioritized for sprint release" value={initialDueReason} onChange={(e) => setInitialDueReason(e.target.value)} className="bg-white" />
+              </Field>
+              <Button type="submit" disabled={!initialDueDate || act.isPending}>Set Deadline &amp; Release Task</Button>
+            </form>
+          )}
+        </Card>
+      )}
 
       {panel === "edit" && <EditPanel t={t} onSave={(b) => act.mutate({ path: "", method: "PATCH", body: b })} onClose={() => setPanel(null)} />}
       {panel === "reassign" && <ReassignPanel t={t} people={people.data ?? []} onSave={(b) => post("/reassign", b)} onClose={() => setPanel(null)} />}
@@ -164,14 +238,39 @@ export function TaskDetail() {
       {panel === "extension" && <RequestExtensionPanel t={t} onSave={(b) => post("/extension-requests", b)} onClose={() => setPanel(null)} />}
       {panel === "explain" && <ExplainPanel t={t} onSubmit={(b) => post("/delay-reasons", b)} onClose={() => setPanel(null)} error={act.error} busy={act.isPending} />}
       {panel === "blocker" && <RaiseBlockerPanel onSave={(b) => act.mutate({ path: "/blockers", body: b })} onClose={() => setPanel(null)} error={act.error} busy={act.isPending} />}
-      {panel === "review_delay" && <ReviewDelayPanel onSave={(b) => reviewDelay.mutate(b)} onClose={() => setPanel(null)} />}
+      {panel === "review_delay" && <ReviewDelayPanel suggestedDate={t.delay?.items?.[0]?.expected_completion_at?.slice(0, 10)} onSave={(b) => reviewDelay.mutate(b)} onClose={() => setPanel(null)} />}
 
       <div className="grid gap-5 lg:grid-cols-[1fr_20rem]">
         <div className="space-y-5">
           <Card className="p-5">
             <h2 className="text-sm font-semibold">Description</h2>
-            <p className="mt-2 whitespace-pre-wrap text-sm text-slate-700">{t.description}</p>
-            {t.instructions && (<><h2 className="mt-5 text-sm font-semibold">Special Note</h2><p className="mt-2 whitespace-pre-wrap text-sm text-slate-700">{t.instructions}</p></>)}
+            {t.description ? (
+              <p className="mt-2 whitespace-pre-wrap text-sm text-slate-700">{t.description}</p>
+            ) : (t.voice_notes?.some((v) => v.purpose !== "special_note")) ? (
+              <p className="mt-1 text-xs text-slate-500">Audio brief attached — listen below.</p>
+            ) : null}
+            <VoiceNoteList
+              notes={(t.voice_notes ?? []).filter((v) => v.purpose !== "special_note")}
+              tz={tz}
+              canDelete={can("edit")}
+              onDeleted={refresh}
+            />
+            {(t.instructions || (t.voice_notes?.some((v) => v.purpose === "special_note"))) && (
+              <>
+                <h2 className="mt-5 text-sm font-semibold">Special Note</h2>
+                {t.instructions ? (
+                  <p className="mt-2 whitespace-pre-wrap text-sm text-slate-700">{t.instructions}</p>
+                ) : (
+                  <p className="mt-1 text-xs text-slate-500">Audio special note attached — listen below.</p>
+                )}
+                <VoiceNoteList
+                  notes={(t.voice_notes ?? []).filter((v) => v.purpose === "special_note")}
+                  tz={tz}
+                  canDelete={can("edit")}
+                  onDeleted={refresh}
+                />
+              </>
+            )}
             {t.status === "cancelled" && <p className="mt-4 rounded-lg bg-slate-100 px-3 py-2 text-sm text-slate-700"><b>Cancelled:</b> {t.cancel_reason}</p>}
             <div className="mt-5">
               <div className="flex justify-between text-xs text-slate-500"><span>Progress</span><span>{t.progress_pct}%</span></div>
@@ -219,6 +318,78 @@ export function TaskDetail() {
           <BlockersSection blockers={t.blockers ?? []} tz={tz} onChanged={refresh} />
 
           <DelaySection t={t} tz={tz} canReview={can("review_delay")} onReview={() => setPanel("review_delay")} />
+
+          {t.time && (
+            <Card className="p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Clock size={16} className="text-indigo-600" />
+                  <h2 className="text-sm font-semibold">Time &amp; Daily Hours</h2>
+                  {t.timer_running && <Badge tone="green">Timer running</Badge>}
+                </div>
+                {iAmAssignee && !["completed", "cancelled"].includes(t.status) && (
+                  <Button variant="outline" className="py-1 text-xs" onClick={() => setShowManualTime((v) => !v)}>
+                    <Plus size={13} /> {showManualTime ? "Close" : "Log Today's Hours Manually"}
+                  </Button>
+                )}
+              </div>
+              <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                <div className="rounded-lg bg-indigo-50/70 px-3 py-2 text-center">
+                  <div className="text-lg font-semibold text-indigo-800">{fmtDuration(t.time.today_seconds ?? 0)}</div>
+                  <div className="text-[11px] text-slate-600">Today</div>
+                </div>
+                <div className="rounded-lg bg-slate-50 px-3 py-2 text-center">
+                  <div className="text-lg font-semibold text-slate-900">{fmtDuration(t.time.active_seconds)}</div>
+                  <div className="text-[11px] text-slate-500">Total Logged</div>
+                </div>
+                <div className="rounded-lg bg-slate-50 px-3 py-2 text-center">
+                  <div className="text-lg font-semibold text-slate-900">{fmtDuration(t.time.avg_daily_seconds ?? 0)}</div>
+                  <div className="text-[11px] text-slate-500">Avg / Day ({t.time.days_worked ?? 0}d)</div>
+                </div>
+                <div className="rounded-lg bg-slate-50 px-3 py-2 text-center">
+                  <div className="text-xs font-semibold text-slate-800 mt-1">
+                    Timer {fmtDuration(t.time.timer_seconds ?? 0)}
+                  </div>
+                  <div className="text-xs font-semibold text-orange-700">
+                    Manual {fmtDuration(t.time.manual_seconds ?? 0)}
+                  </div>
+                </div>
+              </div>
+              {showManualTime && (
+                <div className="mt-3">
+                  <ManualTimeForm taskId={t.id} onDone={() => { setShowManualTime(false); refresh(); }} onCancel={() => setShowManualTime(false)} />
+                </div>
+              )}
+              {t.time.sessions.length > 0 ? (
+                <ul className="mt-3 divide-y divide-slate-100 text-xs">
+                  {t.time.sessions.slice().reverse().slice(0, 12).map((s) => (
+                    <li key={s.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                      <span className="flex flex-wrap items-center gap-2">
+                        <Badge tone={s.source === "manual" ? "orange" : s.running ? "green" : "grey"}>
+                          {s.source === "manual" ? "Manual" : s.running ? "Live" : "Timer"}
+                        </Badge>
+                        <span className="font-semibold text-slate-800">{fmtDuration(s.seconds)}</span>
+                        <span className="text-slate-500">{s.work_date ?? fmtDay(s.started_at, tz)}</span>
+                        {s.note && <span className="italic text-slate-600">“{s.note}”</span>}
+                      </span>
+                      {s.source === "manual" && s.work_date === new Date().toISOString().slice(0, 10) && iAmAssignee && (
+                        <button
+                          type="button"
+                          onClick={() => deleteManual.mutate(s.id)}
+                          className="text-slate-400 hover:text-red-600 cursor-pointer"
+                          title="Delete today's manual entry"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="mt-3 text-xs text-slate-500">No hours logged on this task yet. Click Start to run the timer or log hours manually.</p>
+              )}
+            </Card>
+          )}
 
           <Card className="p-5">
             <div className="flex items-center justify-between">
@@ -310,7 +481,7 @@ export function TaskDetail() {
               </div>
 
               <div>
-                <dt className="text-xs font-medium uppercase tracking-wide text-slate-500">Task Owner</dt>
+                <dt className="text-xs font-medium uppercase tracking-wide text-slate-500">Task Lead</dt>
                 {t.ownership && t.ownership.length > 0 ? (
                   <div>
                     <dd className="font-medium text-indigo-700">{t.ownership[t.ownership.length - 1].full_name}</dd>
@@ -319,7 +490,7 @@ export function TaskDetail() {
                 ) : (
                   <div>
                     <dd className="font-medium text-slate-900">{t.assignee.full_name}</dd>
-                    <dd className="text-xs text-slate-500">Task Assignee (Default Owner)</dd>
+                    <dd className="text-xs text-slate-500">Task Assignee</dd>
                   </div>
                 )}
               </div>
@@ -398,6 +569,8 @@ const Buttons = ({ cta, onClose, danger, disabled }: { cta: string; onClose: () 
 );
 
 function EditPanel({ t, onSave, onClose }: { t: Task; onSave: (b: Record<string, unknown>) => void; onClose: () => void }) {
+  const qc = useQueryClient();
+  const invalidateTask = () => qc.invalidateQueries({ queryKey: ["task", String(t.id)] });
   const [f, setF] = useState({
     title: t.title,
     description: t.description ?? "",
@@ -456,8 +629,24 @@ function EditPanel({ t, onSave, onClose }: { t: Task; onSave: (b: Record<string,
         className="grid gap-3 sm:grid-cols-2"
       >
         <div className="sm:col-span-2"><Field label="Title"><Input required minLength={3} value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} /></Field></div>
-        <div className="sm:col-span-2"><Field label="Description"><textarea required rows={3} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} className={textarea} /></Field></div>
-        <div className="sm:col-span-2"><Field label="Special Note"><textarea rows={2} value={f.instructions} onChange={(e) => setF({ ...f, instructions: e.target.value })} className={textarea} placeholder="Special note..." /></Field></div>
+        <div className="sm:col-span-2">
+          <div className="mb-1 text-xs font-medium text-slate-700">{(t.voice_notes?.length ?? 0) > 0 ? "Description (optional — voice note attached)" : "Description"}</div>
+          <textarea required={(t.voice_notes?.length ?? 0) === 0} rows={3} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} className={textarea} />
+        </div>
+        <div className="sm:col-span-2">
+          <div className="mb-1 text-xs font-medium text-slate-700">Special Note</div>
+          <textarea rows={2} value={f.instructions} onChange={(e) => setF({ ...f, instructions: e.target.value })} className={textarea} placeholder="Special note..." />
+        </div>
+        <div className="sm:col-span-2">
+          <VoiceNoteInput
+            taskId={t.id}
+            title="Voice notes for this task"
+            description="Record or upload audio under Description or Special Note for the assignee."
+            notes={t.voice_notes ?? []}
+            onAdded={invalidateTask}
+            onRemoved={invalidateTask}
+          />
+        </div>
 
         <div className="sm:col-span-2">
           <Field label={`Responsible Heads (${selectedHeads.length} selected, multiple heads supported)`}>
@@ -584,13 +773,25 @@ function FinishPanel({ t, review, lateRequired, onSave, onClose }: { t: Task; re
   const [notes, setNotes] = useState("");
   const [evidence, setEvidence] = useState("");
   const [late, setLate] = useState("");
+  const [noTimeReason, setNoTimeReason] = useState("");
+  const needsNoTimeReason = (t.time?.active_seconds ?? 0) <= 0;
   return (
     <Panel title={review ? "Submit for review" : "Mark as complete"}>
       <p className="mb-3 text-xs text-slate-500">
-        {t.project_id || t.head || t.qa ? `The QA (if there is one) tests it first and sends bugs back to you to fix, then the head (if there is one) approves it, then the CEO or Owner reviews it. It counts as completed only after that.` : review ? "A reviewer will check this before it counts as completed." : "You are confirming the work is done. A manager can still verify it, or send it back if a problem turns up later."}
+        {t.project_id || t.head || t.qa ? `The QA (if there is one) tests it first and sends bugs back to you to fix, then the head (if there is one) approves it, then the CEO or Founder reviews it. It counts as completed only after that.` : review ? "A reviewer will check this before it counts as completed." : "You are confirming the work is done. A manager can still verify it, or send it back if a problem turns up later."}
       </p>
       <form
-        onSubmit={(e) => { e.preventDefault(); onSave({ summary, tested, test_notes: notes || null, evidence_url: evidence || null, late_reason: late.trim() || null }); }}
+        onSubmit={(e) => {
+          e.preventDefault();
+          onSave({
+            summary,
+            tested,
+            test_notes: notes || null,
+            evidence_url: evidence || null,
+            late_reason: late.trim() || null,
+            no_time_reason: needsNoTimeReason ? noTimeReason.trim() || null : null,
+          });
+        }}
         className="grid gap-3 sm:grid-cols-2"
       >
         <div className="sm:col-span-2"><Field label="What did you do?"><textarea required minLength={5} rows={3} value={summary} onChange={(e) => setSummary(e.target.value)} className={textarea} /></Field></div>
@@ -601,6 +802,13 @@ function FinishPanel({ t, review, lateRequired, onSave, onClose }: { t: Task; re
         </fieldset>
         <div className="sm:col-span-2"><Field label={tested ? "Test notes (optional)" : "Why not, or what remains to be tested? (required)"}><Input required={!tested} value={notes} onChange={(e) => setNotes(e.target.value)} /></Field></div>
         <Field label="Evidence link (optional: pull request, test run, demo)"><Input type="url" placeholder="https://" value={evidence} onChange={(e) => setEvidence(e.target.value)} /></Field>
+        {needsNoTimeReason && (
+          <div className="sm:col-span-2 rounded-lg border border-amber-200 bg-amber-50 p-3">
+            <Field label="No timer or manual hours logged on this task yet — explain why (or close & log today's hours manually)">
+              <Input required minLength={5} value={noTimeReason} onChange={(e) => setNoTimeReason(e.target.value)} placeholder="e.g. Completed via quick verification check (10 mins)..." />
+            </Field>
+          </div>
+        )}
         {(t.delay?.required || lateRequired) && (
           <div className="sm:col-span-2 rounded-lg border border-red-200 bg-red-50 p-3">
             <Field label="This task is past its deadline. Why was it late? (required)">
@@ -621,9 +829,9 @@ function SubmitToOwnerPanel({ onSave, onClose }: { onSave: (b: Record<string, un
   const [evidence, setEvidence] = useState("");
 
   return (
-    <Panel title="Complete & Submit to Owner">
+    <Panel title="Complete & Submit to Founder">
       <p className="mb-3 text-xs text-slate-500">
-        As CEO, you can complete this task directly and submit it to the Owner for executive review, as an allowed alternative to transferring it onward.
+        As CEO, you can complete this task directly and submit it to the Founder for executive review, as an allowed alternative to transferring it onward.
       </p>
       <form
         onSubmit={(e) => {
@@ -651,7 +859,7 @@ function SubmitToOwnerPanel({ onSave, onClose }: { onSave: (b: Record<string, un
         )}
         <Field label="Evidence link (optional)"><Input type="url" placeholder="https://" value={evidence} onChange={(e) => setEvidence(e.target.value)} /></Field>
         <div className="sm:col-span-2">
-          <Buttons cta="Complete & Submit to Owner" onClose={onClose} />
+          <Buttons cta="Complete & Submit to Founder" onClose={onClose} />
         </div>
       </form>
     </Panel>
@@ -665,12 +873,12 @@ function ReviewPanel({ stage, onSave, onClose }: { stage: "qa" | "head" | "leade
   const [bugSheetUrl, setBugSheetUrl] = useState("");
   const [solved, setSolved] = useState(false);
   return (
-    <Panel title={stage === "qa" ? "Test this work (QA)" : stage === "head" ? "Approve this work (head)" : stage === "leadership" ? "Review this work (CEO / Owner)" : "Review submitted work"}>
+    <Panel title={stage === "qa" ? "Test this work (QA)" : stage === "head" ? "Approve this work (head)" : stage === "leadership" ? "Review this work (CEO / Founder)" : "Review submitted work"}>
       {stage === "qa" && <p className="mb-3 text-xs text-slate-500">Found a bug? Choose “Report bugs” and describe them: the task goes back to the developer, who fixes them and submits it again for you to re-test. When everything works and every bug is solved, tick the box and pass it to the head.</p>}
-      {stage === "head" && <p className="mb-3 text-xs text-slate-500">If you approve, it goes to the CEO or Owner for the final review. You can also send it back.</p>}
-      {stage === "leadership" && <p className="mb-3 text-xs text-slate-500">Marking it reviewed completes the task. Either the CEO or the Owner can do this.</p>}
+      {stage === "head" && <p className="mb-3 text-xs text-slate-500">If you approve, it goes to the CEO or Founder for the final review. You can also send it back.</p>}
+      {stage === "leadership" && <p className="mb-3 text-xs text-slate-500">Marking it reviewed completes the task. Either the CEO or the Founder can do this.</p>}
       <form onSubmit={(e) => { e.preventDefault(); onSave({ decision, reason_code: decision === "reject" ? code : null, comment: comment || null, bug_sheet_url: (decision === "reject" && bugSheetUrl.trim()) ? bugSheetUrl.trim() : null }); }} className="grid gap-3 sm:grid-cols-2">
-        <Field label="Decision"><Select value={decision} onChange={(e) => setDecision(e.target.value as "approve" | "reject")}><option value="approve">{stage === "qa" ? "Passed: all bugs solved, send to the head" : stage === "head" ? "Approve: send to CEO / Owner" : stage === "leadership" ? "Reviewed: mark completed" : "Approve: it is done"}</option><option value="reject">{stage === "qa" ? "Report bugs: send back to the developer" : "Send back for changes"}</option></Select></Field>
+        <Field label="Decision"><Select value={decision} onChange={(e) => setDecision(e.target.value as "approve" | "reject")}><option value="approve">{stage === "qa" ? "Passed: all bugs solved, send to the head" : stage === "head" ? "Approve: send to CEO / Founder" : stage === "leadership" ? "Reviewed: mark completed" : "Approve: it is done"}</option><option value="reject">{stage === "qa" ? "Report bugs: send back to the developer" : "Send back for changes"}</option></Select></Field>
         {decision === "reject" && <Field label="Reason"><Select value={code} onChange={(e) => setCode(e.target.value)}>{REASONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</Select></Field>}
         <div className="sm:col-span-2"><Field label={decision === "reject" ? (stage === "qa" ? "Describe the bugs you found (required)" : "What needs to change? (required)") : "Comment (optional)"}><Input required={decision === "reject"} value={comment} onChange={(e) => setComment(e.target.value)} /></Field></div>
         {decision === "reject" && (

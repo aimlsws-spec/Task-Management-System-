@@ -74,7 +74,9 @@ def process_event(db: Session, ev: OutboxEvent) -> tuple[str, list[int]]:
         c = SimpleNamespace(
             actor=actor, task_no=task.task_no if task else "", title=task.title if task else "", priority=task.priority if task else "",
             assignee=emp_names.get(task.assignee_id, "") if task else "", assigner=emp_names.get(task.assigned_by_id, "") if task else "",
-            due=templates.when(task.due_at, user.timezone) if task else "", hours=round(task.estimated_seconds / 3600, 1) if task else "",
+            due=templates.when(task.due_at, user.timezone) if (task and task.due_at) else ("Pending (Head to set)" if task else ""), hours=round(task.estimated_seconds / 3600, 1) if task else "",
+            due_before=templates.when(datetime.fromisoformat(str(payload.get("before", {}).get("due_at")).rstrip("Z")), user.timezone)
+            if (payload.get("before") or {}).get("due_at") else "",
             due_after=templates.when(datetime.fromisoformat(str(payload.get("after", {}).get("due_at")).rstrip("Z")), user.timezone)
             if (payload.get("after") or {}).get("due_at") else "", a=payload.get("after") or {}, b=payload.get("before") or {},
             **extra,

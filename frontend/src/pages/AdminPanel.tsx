@@ -15,15 +15,15 @@ export function AdminPanel() {
           <div className="flex items-center gap-2.5">
             <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-base text-white shadow-sm">👑</span>
             <div>
-              <div className="font-semibold text-indigo-900">Owner System Administration</div>
-              <div className="text-xs text-indigo-700">You are accessing the Admin Panel with full system owner privileges.</div>
+              <div className="font-semibold text-indigo-900">Founder System Control</div>
+              <div className="text-xs text-indigo-700">Managing system settings, invitations, and organization setup as Founder.</div>
             </div>
           </div>
           <Link
             to="/?panel=owner"
             className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-1.5 text-xs font-semibold text-indigo-700 border border-indigo-200 shadow-sm hover:bg-indigo-50 hover:text-indigo-800 transition-colors"
           >
-            <ArrowLeft size={14} /> Back to Owner Executive Panel
+            <ArrowLeft size={14} /> Back to Founder Panel
           </Link>
         </div>
       )}

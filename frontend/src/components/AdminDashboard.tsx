@@ -155,8 +155,8 @@ export function AdminDashboard({ name }: { name?: string }) {
   return (
     <div className="space-y-6">
       <PageHeader
-        title={`Welcome, ${name?.split(" ")[0] || "Administrator"}`}
-        subtitle="System health, organization overview, and administration controls."
+        title={`Welcome, ${name && name !== "Administrator" ? name.split(" ")[0] : "Founder"}`}
+        subtitle="System health, organization overview, and workspace controls."
         actions={
           <div className="flex items-center gap-2">
             <Button
@@ -343,13 +343,13 @@ export function AdminDashboard({ name }: { name?: string }) {
                 )}
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-slate-800">Owner Account</span>
+                    <span className="text-xs font-semibold text-slate-800">Founder Account</span>
                     {hasOwner ? <Badge tone="green">Ready</Badge> : <Badge tone="orange">Needed</Badge>}
                   </div>
                   <p className="mt-0.5 text-xs text-slate-500">
                     {hasOwner
-                      ? "Owner role is registered or active. The Owner has top-level task and workload authority."
-                      : "No Owner registered yet. Register an Owner email under Role emails."}
+                      ? "Founder role is registered or active. The Founder has top-level task and workload authority."
+                      : "No Founder registered yet. Register a Founder email under Role emails."}
                   </p>
                 </div>
               </div>

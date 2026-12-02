@@ -124,7 +124,8 @@ body{overflow-wrap:break-word}
 /* Phones: every data table becomes a stack of cards (one per row); each cell shows its column name above the value.
    The labels come from the header cells (see useStackedTables in AppShell). Tables already shown as cards use `hidden`. */
 @media (max-width: 767px) {
-  main .overflow-x-auto { overflow-x: visible; }
+  main .overflow-x-auto:not(:has(table[data-no-stack])) { overflow-x: visible; }
+  main .overflow-x-auto:has(table[data-no-stack]) { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; }
   main table:not(.hidden):not([data-no-stack]) { display: block; width: 100%; }
   main table:not(.hidden):not([data-no-stack]) thead { display: none; }
   main table:not(.hidden):not([data-no-stack]) tbody { display: block; }

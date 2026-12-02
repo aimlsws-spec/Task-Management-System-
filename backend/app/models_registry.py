@@ -7,6 +7,7 @@ from app.modules.collab import models as _collab  # noqa: F401
 from app.modules.notifications import models as _notifications  # noqa: F401
 from app.modules.org import models as _org  # noqa: F401
 from app.modules.rbac import models as _rbac  # noqa: F401
+from app.modules.reminders import models as _reminders  # noqa: F401
 from app.modules.tasks import models as _tasks  # noqa: F401
 from app.modules.timetracking import models as _timetracking  # noqa: F401
 from app.modules.workcal import models as _workcal  # noqa: F401

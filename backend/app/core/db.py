@@ -1,12 +1,27 @@
 from collections.abc import Iterator
 
 from fastapi import Depends
-from sqlalchemy import BigInteger, create_engine
+from sqlalchemy import BigInteger, create_engine, event
 from sqlalchemy.dialects import mysql
 from sqlalchemy.engine import Engine
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.schema import CreateTable
 
 from app.core.config import get_settings
+
+MYSQL_CHARSET = "utf8mb4"
+MYSQL_COLLATION = "utf8mb4_unicode_ci"
+
+
+@compiles(CreateTable, "mysql")
+def _compile_mysql_create_table_utf8mb4(element: CreateTable, compiler, **kw) -> str:
+    """Guarantee every future SQLAlchemy / Alembic table is created with InnoDB + utf8mb4 + utf8mb4_unicode_ci."""
+    opts = element.element.dialect_options["mysql"]
+    opts["charset"] = MYSQL_CHARSET
+    opts["collate"] = MYSQL_COLLATION
+    opts.setdefault("engine", "InnoDB")
+    return compiler.visit_create_table(element, **kw)
 
 
 class Base(DeclarativeBase):
@@ -22,7 +37,19 @@ def make_engine(url: str) -> Engine:
     """MySQL 8 is the only supported database (project decision). No other engine is accepted."""
     if not url.startswith("mysql+pymysql://"):
         raise RuntimeError("Only MySQL is supported: TMS_DATABASE_URL must start with 'mysql+pymysql://'")
-    return create_engine(url, pool_pre_ping=True, pool_recycle=1800)
+    eng = create_engine(
+        url,
+        pool_pre_ping=True,
+        pool_recycle=1800,
+        connect_args={"charset": MYSQL_CHARSET},
+    )
+
+    @event.listens_for(eng, "connect")
+    def _set_utf8mb4_session(dbapi_connection, _connection_record) -> None:
+        with dbapi_connection.cursor() as cur:
+            cur.execute(f"SET NAMES {MYSQL_CHARSET} COLLATE {MYSQL_COLLATION}")
+
+    return eng
 
 
 engine = make_engine(get_settings().database_url)

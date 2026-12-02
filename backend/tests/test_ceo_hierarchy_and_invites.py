@@ -312,6 +312,10 @@ def test_ceo_can_create_departments_and_employees_in_authorized_company(client, 
     # 6. CEO CANNOT set leaders on a department in unauthorized company 1
     with seeded() as s:
         dept_c1 = s.scalar(select(Department).where(Department.company_id == 1))
+        if dept_c1 is None:
+            dept_c1 = Department(name="Company 1 Dept", code="C1-DEPT", company_id=1, is_active=True)
+            s.add(dept_c1)
+            s.commit()
         dept_c1_id = dept_c1.id
 
     r = client.put(
@@ -320,4 +324,142 @@ def test_ceo_can_create_departments_and_employees_in_authorized_company(client, 
         json={"head_employee_ids": [new_emp_id], "sub_head_employee_ids": []},
     )
     assert r.status_code == 403, r.text
+
+
+def test_coo_manager_can_invite_add_dept_and_edit_hierarchy_below_them(client, as_user, seeded):
+    # Setup company 5, CEO, and COO (manager role)
+    with seeded() as s:
+        c5 = Company(name="COO Test Co", code="coo-test-co", is_active=True)
+        s.add(c5)
+        s.flush()
+        d5 = Department(name="Ops Dept", code="OPS-5", company_id=c5.id, self_service=True)
+        s.add(d5)
+        s.flush()
+
+        # CEO
+        ceo_user = User(email="ceo5@coo.example", password_hash=hash_password(PW), is_active=True)
+        s.add(ceo_user)
+        s.flush()
+        ceo_role = s.scalar(select(Role).where(Role.code == "ceo"))
+        s.add(UserRole(user_id=ceo_user.id, role_id=ceo_role.id))
+        s.add(CompanyCEO(company_id=c5.id, user_id=ceo_user.id))
+        ceo_emp = Employee(
+            user_id=ceo_user.id, employee_code="EMP-CEO5", full_name="CEO Five",
+            department_id=d5.id, company_id=c5.id, status="active",
+        )
+        s.add(ceo_emp)
+        s.flush()
+
+        # COO (role manager)
+        coo_user = User(email="coo5@coo.example", password_hash=hash_password(PW), is_active=True)
+        s.add(coo_user)
+        s.flush()
+        mgr_role = s.scalar(select(Role).where(Role.code == "manager"))
+        s.add(UserRole(user_id=coo_user.id, role_id=mgr_role.id))
+        coo_emp = Employee(
+            user_id=coo_user.id, employee_code="EMP-COO5", full_name="COO Five",
+            department_id=d5.id, company_id=c5.id, status="active", job_title="COO",
+        )
+        s.add(coo_emp)
+        s.flush()
+
+        # Subordinates under COO (Staff A and Staff B)
+        staff_a_user = User(email="staff_a@coo.example", password_hash=hash_password(PW), is_active=True)
+        s.add(staff_a_user)
+        s.flush()
+        emp_role = s.scalar(select(Role).where(Role.code == "employee"))
+        s.add(UserRole(user_id=staff_a_user.id, role_id=emp_role.id))
+        staff_a = Employee(
+            user_id=staff_a_user.id, employee_code="EMP-STA", full_name="Staff A",
+            department_id=d5.id, company_id=c5.id, status="active",
+        )
+        s.add(staff_a)
+        s.flush()
+
+        staff_b_user = User(email="staff_b@coo.example", password_hash=hash_password(PW), is_active=True)
+        s.add(staff_b_user)
+        s.flush()
+        s.add(UserRole(user_id=staff_b_user.id, role_id=emp_role.id))
+        staff_b = Employee(
+            user_id=staff_b_user.id, employee_code="EMP-STB", full_name="Staff B",
+            department_id=d5.id, company_id=c5.id, status="active",
+        )
+        s.add(staff_b)
+        s.flush()
+
+        # Reporting relationships: COO -> CEO; Staff A -> COO; Staff B -> COO
+        s.add(ReportingRelationship(employee_id=coo_emp.id, reports_to_id=ceo_emp.id, relation_type="primary"))
+        s.add(ReportingRelationship(employee_id=staff_a.id, reports_to_id=coo_emp.id, relation_type="primary"))
+        s.add(ReportingRelationship(employee_id=staff_b.id, reports_to_id=coo_emp.id, relation_type="primary"))
+        s.commit()
+
+        c5_id = c5.id
+        d5_id = d5.id
+        ceo_emp_id = ceo_emp.id
+        coo_emp_id = coo_emp.id
+        staff_a_id = staff_a.id
+        staff_b_id = staff_b.id
+
+    h_coo = login(client, "coo5@coo.example", PW)
+
+    # 1. COO CAN add a department for their company
+    r = client.post(
+        f"{API}/departments",
+        headers=h_coo,
+        json={"name": "Logistics", "code": "LOG-5", "company_id": c5_id},
+    )
+    assert r.status_code == 201, r.text
+    new_dept_id = r.json()["id"]
+
+    # 2. COO CANNOT add department to unauthorized company
+    r = client.post(
+        f"{API}/departments",
+        headers=h_coo,
+        json={"name": "Unauthorized Dept", "code": "UNAUTH-5", "company_id": 99999},
+    )
+    assert r.status_code == 403
+
+    # 3. COO CAN invite employee / department head in their company
+    r = client.post(
+        f"{API}/role-invites",
+        headers=h_coo,
+        json={
+            "email": "invited_emp@coo.example",
+            "role_code": "employee",
+            "company_id": c5_id,
+            "department_id": new_dept_id,
+        },
+    )
+    assert r.status_code == 201, r.text
+
+    # 4. COO CANNOT invite CEO or Founder (rank >= manager rank)
+    r = client.post(
+        f"{API}/role-invites",
+        headers=h_coo,
+        json={"email": "illegal_ceo@coo.example", "role_code": "ceo", "company_id": c5_id},
+    )
+    assert r.status_code == 403
+
+    # 5. COO CAN edit hierarchy for employees below them (reassign Staff B to report to Staff A)
+    r = client.post(
+        f"{API}/hierarchy/relationships",
+        headers=h_coo,
+        json={"employee_id": staff_b_id, "reports_to_id": staff_a_id},
+    )
+    assert r.status_code == 204
+
+    # 6. COO CANNOT reassign their own manager or repoint the CEO (rank >= manager)
+    r = client.post(
+        f"{API}/hierarchy/relationships",
+        headers=h_coo,
+        json={"employee_id": coo_emp_id, "reports_to_id": staff_a_id},
+    )
+    assert r.status_code == 403
+
+    r = client.post(
+        f"{API}/hierarchy/relationships",
+        headers=h_coo,
+        json={"employee_id": ceo_emp_id, "reports_to_id": coo_emp_id},
+    )
+    assert r.status_code == 403
 

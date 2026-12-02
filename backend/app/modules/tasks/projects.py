@@ -18,12 +18,32 @@ from app.modules.tasks.models import Project, ProjectHead, ProjectMember, Projec
 from app.modules.workcal import service as cal
 
 LEADERSHIP_ROLES = {"owner", "ceo"}
+DEADLINE_OPTIONAL_ROLES = {"owner", "ceo", "manager"}
 EDITABLE_STATUS = ("active", "on_hold", "archived")
 
 
 def is_leadership(p: Principal) -> bool:
     """Owner or CEO (the two who sign off). Role-based on purpose: the Admin outranks them but signs nothing off."""
     return bool(set(p.roles) & LEADERSHIP_ROLES)
+
+
+def can_edit_project(p: Principal, pr: Project) -> bool:
+    """CEO and Founder can edit any project in their company; other creators (COO/Head/SubHead) may edit only projects they created."""
+    if not p.can_access_company(getattr(pr, "company_id", 1)) or not p.has("project.manage"):
+        return False
+    if is_leadership(p):
+        return True
+    return bool(p.employee is not None and getattr(pr, "owner_employee_id", None) == p.employee.id)
+
+
+def can_delete_project(p: Principal, pr: Project) -> bool:
+    """Only CEO and Founder have authority to delete projects."""
+    return is_leadership(p) and p.can_access_company(getattr(pr, "company_id", 1))
+
+
+def can_omit_deadline(p: Principal) -> bool:
+    """Founder (Owner), CEO, and COO (Manager) may create projects without specifying a deadline."""
+    return bool(set(p.roles) & DEADLINE_OPTIONAL_ROLES) or p.rank >= 80
 
 
 def _me(p: Principal) -> int:
@@ -59,9 +79,25 @@ def can_view(db: Session, p: Principal, pr: Project) -> bool:
     if not p.can_access_company(getattr(pr, "company_id", 1)):
         return False
     me = _me(p)
+    if pr.ends_on is None or getattr(pr, "deadline_pending", False):
+        if can_omit_deadline(p) or (me and me == getattr(pr, "owner_employee_id", None)):
+            return True
+        return bool(me and me in loop.deadline_head_ids_for_project(db, pr))
     if p.has("project.manage") or me in (pr.assignee_id, pr.head_employee_id, getattr(pr, "sub_head_employee_id", None), pr.qa_employee_id) or me in loop.project_head_ids(db, pr) or me in team_ids(db, pr) or me in project_qa_ids(db, pr):
         return True
     return db.scalar(select(Task.id).where(Task.project_id == pr.id, or_(Task.assignee_id == me, Task.assigned_by_id == me)).limit(1)) is not None
+
+
+def can_set_project_deadline(db: Session, p: Principal, pr: Project) -> bool:
+    """True when the project is waiting on an initial deadline and caller is a responsible Head or Leadership."""
+    if pr.status in ("completed", "archived"):
+        return False
+    if pr.ends_on is not None and not getattr(pr, "deadline_pending", False):
+        return False
+    if can_omit_deadline(p):
+        return True
+    me = _me(p)
+    return bool(me and me in loop.deadline_head_ids_for_project(db, pr))
 
 
 def visible_project(db: Session, p: Principal, project_id: int) -> Project:
@@ -122,6 +158,7 @@ def summary(db: Session, pr: Project) -> dict:
         "head_reviewed_by": head_reviewer,
         "head_review_note": getattr(pr, "head_review_note", None),
         "starts_on": pr.starts_on.isoformat() if pr.starts_on else None, "ends_on": pr.ends_on.isoformat() if pr.ends_on else None,
+        "deadline_pending": bool(getattr(pr, "deadline_pending", False) or pr.ends_on is None),
         "counts": c, "ready_for_review": c["ready_for_review"],
     }  # fmt: skip
 
@@ -151,7 +188,8 @@ def list_projects(db: Session, p: Principal, company_id: int | None = None) -> l
 
 
 def detail(db: Session, p: Principal, pr: Project) -> dict:
-    from app.modules.tasks import service
+    from app.modules.tasks import service, voice_notes
+    from app.modules.timetracking import service as ts
 
     tasks = service.list_tasks(db, p, {"project_id": pr.id}, 1, 100)["items"]
     by_id = {t["id"]: t for t in tasks}
@@ -169,10 +207,28 @@ def detail(db: Session, p: Principal, pr: Project) -> dict:
         })  # fmt: skip
     members = [_person(db, i) for i in sorted(team_ids(db, pr))]
     reviewer = db.scalar(select(Employee.full_name).where(Employee.user_id == pr.reviewed_by_user_id)) if pr.reviewed_by_user_id else None
+    me_emp_id = _me(p)
+    can_track_time = bool(
+        me_emp_id
+        and pr.status in ("active", "on_hold")
+        and (
+            pr.assignee_id == me_emp_id
+            or me_emp_id in team_ids(db, pr)
+            or me_emp_id in project_qa_ids(db, pr)
+            or me_emp_id in loop.project_head_ids(db, pr)
+            or is_leadership(p)
+        )
+    )
     return out | {
         "members": members, "points": points, "tasks": tasks, "completed_at": _z(pr.completed_at), "review_note": pr.review_note,
         "reviewed_by": reviewer, "created_at": _z(pr.created_at),
+        "voice_notes": voice_notes.list_for_project(db, pr.id),
+        "time": ts.project_time(db, pr, me_emp_id),
+        "can_track_time": can_track_time,
         "can_manage": p.has("project.manage"),
+        "can_edit": can_edit_project(p, pr),
+        "can_delete": can_delete_project(p, pr),
+        "can_set_deadline": can_set_project_deadline(db, p, pr),
         "can_head_complete": can_head_submit(db, p, pr),
         "can_complete": is_leadership(p) and p.has("project.manage") and pr.status == "active" and out["ready_for_review"],
     }  # fmt: skip
@@ -220,7 +276,8 @@ def _set_members(db: Session, p: Principal, pr: Project, ids: list[int]) -> None
         db.query(ProjectMember).filter(ProjectMember.project_id == pr.id, ProjectMember.employee_id == i).delete()
     for i in sorted(wanted - have):
         db.add(ProjectMember(project_id=pr.id, employee_id=i))
-        _tell(db, p, "PROJECT_MEMBER_ADDED", pr, db.get(Employee, i))
+        if pr.ends_on is not None and not getattr(pr, "deadline_pending", False):
+            _tell(db, p, "PROJECT_MEMBER_ADDED", pr, db.get(Employee, i))
     db.flush()
 
 
@@ -286,7 +343,8 @@ def _set_qa_members(db: Session, p: Principal, pr: Project, qa_ids: list[int] | 
         db.query(ProjectQAMember).filter(ProjectQAMember.project_id == pr.id, ProjectQAMember.employee_id == qid).delete()
     for qid in wanted - have:
         db.add(ProjectQAMember(project_id=pr.id, employee_id=qid))
-        _tell(db, p, "PROJECT_QA_NAMED", pr, db.get(Employee, qid))
+        if pr.ends_on is not None and not getattr(pr, "deadline_pending", False):
+            _tell(db, p, "PROJECT_QA_NAMED", pr, db.get(Employee, qid))
     primary_qa = sorted(wanted)[0] if wanted else None
     if pr.qa_employee_id != primary_qa:
         pr.qa_employee_id = primary_qa
@@ -330,12 +388,11 @@ def create_project(db: Session, p: Principal, d: dict, request: Request) -> Proj
         raise Conflict("PROJECT_EXISTS", "A project with this code already exists")
     s = d.get("starts_on") or cal.utc_to_local(db, clock.utcnow()).date()
     e = d.get("ends_on")
-    if e is None:
-        raise AppError("DEADLINE_REQUIRED", "A project needs a deadline (end date)", 422)
-    if e < cal.utc_to_local(db, clock.utcnow()).date():
-        raise AppError("PAST_DEADLINE", "The project deadline cannot be in the past", 422)
-    if s and e < s:
-        raise AppError("INVALID_DATES", "End date cannot be before start date", 422)
+    if e is not None:
+        if e < cal.utc_to_local(db, clock.utcnow()).date():
+            raise AppError("PAST_DEADLINE", "The project deadline cannot be in the past", 422)
+        if s and e < s:
+            raise AppError("INVALID_DATES", "End date cannot be before start date", 422)
 
     company_id = d.get("company_id") or (p.employee.company_id if p.employee and getattr(p.employee, "company_id", None) else 1)
     if not p.can_access_company(company_id):
@@ -368,24 +425,41 @@ def create_project(db: Session, p: Principal, d: dict, request: Request) -> Proj
         _assert_project_emp_company(qid, "QA member")
 
     if not head_ids and head_id is None and sub_head_id is None:
+        from app.modules.org import service as org_service
+
         target_emp = None
         if assignee_id:
             target_emp = db.get(Employee, assignee_id)
         if not target_emp and member_ids:
             target_emp = db.get(Employee, member_ids[0])
-        dept_id = target_emp.department_id if target_emp else department_id
-        if dept_id:
-            dept = db.get(Department, dept_id)
-            if dept:
-                fallback_heads = []
-                if dept.head_employee_id:
-                    head_id = dept.head_employee_id
-                    fallback_heads.append(dept.head_employee_id)
-                if getattr(dept, "sub_head_employee_id", None):
-                    sub_head_id = dept.sub_head_employee_id
-                    fallback_heads.append(dept.sub_head_employee_id)
-                if fallback_heads:
-                    head_ids = fallback_heads
+        creator_emp_id = p.employee.id if p.employee else None
+        mediators = org_service.mediator_ids_between(db, p.employee, target_emp) if target_emp is not None else None
+        if target_emp is None or mediators:
+            dept_id = target_emp.department_id if target_emp else department_id
+            if dept_id:
+                dept = db.get(Department, dept_id)
+                if dept:
+                    mediator_set = set(mediators) if mediators is not None else None
+                    fallback_heads = []
+                    if (
+                        dept.head_employee_id
+                        and dept.head_employee_id != creator_emp_id
+                        and dept.head_employee_id != assignee_id
+                        and (mediator_set is None or dept.head_employee_id in mediator_set)
+                    ):
+                        head_id = dept.head_employee_id
+                        fallback_heads.append(dept.head_employee_id)
+                    sub_id = getattr(dept, "sub_head_employee_id", None)
+                    if (
+                        sub_id
+                        and sub_id != creator_emp_id
+                        and sub_id != assignee_id
+                        and (mediator_set is None or sub_id in mediator_set)
+                    ):
+                        sub_head_id = sub_id
+                        fallback_heads.append(sub_id)
+                    if fallback_heads:
+                        head_ids = fallback_heads
     elif head_ids and not head_id:
         head_id = head_ids[0]
         if len(head_ids) > 1 and not sub_head_id:
@@ -397,14 +471,20 @@ def create_project(db: Session, p: Principal, d: dict, request: Request) -> Proj
     if qa_ids is None and d.get("qa_employee_id"):
         qa_ids = [d["qa_employee_id"]]
 
+    from app.modules.tasks import voice_notes
+    draft_notes = voice_notes.validate_draft_ids(db, p, d.get("voice_note_ids") or [])
+
     pr = Project(code=code, name=name, description=d.get("description"), expected_result=d.get("expected_result"),
                  department_id=department_id, company_id=company_id, starts_on=s, ends_on=e,
+                 deadline_pending=(e is None),
                  owner_employee_id=p.employee.id if p.employee else None,
                  assignee_id=assignee_id, progress_pct=0,
                  priority=d.get("priority", "medium"),
                  special_note=d.get("special_note") or d.get("instructions"))
     db.add(pr)
     db.flush()
+    if draft_notes:
+        voice_notes.link_to_project(db, p, pr, draft_notes, request)
     _set_heads(db, p, pr, head_ids or [], request)
     if sub_head_id and not head_ids:
         _set_sub_head(db, p, pr, sub_head_id, request)
@@ -412,12 +492,74 @@ def create_project(db: Session, p: Principal, d: dict, request: Request) -> Proj
     _set_members(db, p, pr, member_ids)
     for pt in d.get("points") or []:
         _new_point(db, p, pr, pt)
+    if e is None:
+        deadline_heads = loop.deadline_head_ids_for_project(
+            db, pr, assigner_emp_id=(p.employee.id if p.employee else None)
+        )
+        if not deadline_heads:
+            code_err = "DEADLINE_REQUIRED" if p.rank < 70 else "DEADLINE_HEAD_REQUIRED"
+            raise AppError(
+                code_err,
+                "This employee does not have any head between you and them — you need to add a deadline.",
+                422,
+            )
+        target_user_ids = [
+            uid for uid in (db.scalar(select(Employee.user_id).where(Employee.id == hid)) for hid in deadline_heads) if uid
+        ]
+        outbox.emit(db, "PROJECT_DEADLINE_NEEDED", None, p.user.id, {"after": {
+            "project_id": pr.id, "project": pr.name, "expected_result": (pr.expected_result or "")[:1000],
+            "company_id": pr.company_id, "target_user_ids": target_user_ids,
+        }})
+    else:
+        outbox.emit(db, "PROJECT_CREATED", None, p.user.id, {"after": {
+            "project_id": pr.id, "project": pr.name, **_facts(pr), "head": _name(db, pr.head_employee_id),
+            "sub_head": _name(db, pr.sub_head_employee_id), "qa": _name(db, pr.qa_employee_id),
+            "team": ", ".join(_name(db, i) for i in sorted(team_ids(db, pr)))}})
+    audit.log(db, p.user.id, "PROJECT_CREATED", "project", pr.id,
+              after={"code": pr.code, "name": pr.name, "company_id": pr.company_id, "assignee_id": pr.assignee_id, "head_employee_id": pr.head_employee_id, "sub_head_employee_id": pr.sub_head_employee_id, "qa_employee_id": pr.qa_employee_id, "points": len(d.get("points") or []), "deadline_pending": bool(e is None)}, request=request)  # fmt: skip
+    return pr
+
+
+def set_project_deadline(db: Session, p: Principal, pr: Project, ends_on, request: Request) -> Project:
+    """Head / Sub-Head / Leadership sets the initial deadline on a pending-deadline project and releases it to the team."""
+    if pr.status in ("completed", "archived"):
+        raise Conflict("PROJECT_CLOSED", "Cannot set a deadline on a completed or archived project")
+    if pr.ends_on is not None and not getattr(pr, "deadline_pending", False):
+        raise Conflict("DEADLINE_ALREADY_SET", "This project already has a deadline")
+    if not can_set_project_deadline(db, p, pr):
+        raise Forbidden("Only the responsible Project Head, Department Head, or Leadership can set this project's deadline")
+    today = cal.utc_to_local(db, clock.utcnow()).date()
+    if ends_on < today:
+        raise AppError("PAST_DEADLINE", "The project deadline cannot be in the past", 422)
+    if pr.starts_on and ends_on < pr.starts_on:
+        raise AppError("INVALID_DATES", "End date cannot be before start date", 422)
+    pr.ends_on = ends_on
+    pr.deadline_pending = False
+    db.flush()
+    notified: set[int] = set()
+    for mid in sorted(team_ids(db, pr)):
+        notified.add(mid)
+        emp = db.get(Employee, mid)
+        if emp:
+            _tell(db, p, "PROJECT_MEMBER_ADDED", pr, emp)
+    if pr.assignee_id and pr.assignee_id not in notified:
+        emp = db.get(Employee, pr.assignee_id)
+        if emp:
+            _tell(db, p, "PROJECT_MEMBER_ADDED", pr, emp)
+    for qid in sorted(project_qa_ids(db, pr)):
+        emp = db.get(Employee, qid)
+        if emp:
+            _tell(db, p, "PROJECT_QA_NAMED", pr, emp)
+    setter = p.employee.full_name if p.employee else p.user.email
+    outbox.emit(db, "PROJECT_DEADLINE_SET", None, p.user.id, {"after": {
+        "project_id": pr.id, "project": pr.name, "ends_on": ends_on.isoformat(),
+        "set_by": setter, "company_id": pr.company_id,
+    }})
     outbox.emit(db, "PROJECT_CREATED", None, p.user.id, {"after": {
         "project_id": pr.id, "project": pr.name, **_facts(pr), "head": _name(db, pr.head_employee_id),
         "sub_head": _name(db, pr.sub_head_employee_id), "qa": _name(db, pr.qa_employee_id),
         "team": ", ".join(_name(db, i) for i in sorted(team_ids(db, pr)))}})
-    audit.log(db, p.user.id, "PROJECT_CREATED", "project", pr.id,
-              after={"code": pr.code, "name": pr.name, "company_id": pr.company_id, "assignee_id": pr.assignee_id, "head_employee_id": pr.head_employee_id, "sub_head_employee_id": pr.sub_head_employee_id, "qa_employee_id": pr.qa_employee_id, "points": len(d.get("points") or [])}, request=request)  # fmt: skip
+    audit.log(db, p.user.id, "PROJECT_DEADLINE_SET", "project", pr.id, after={"ends_on": ends_on.isoformat(), "set_by": setter}, request=request)
     return pr
 
 
@@ -427,8 +569,11 @@ def _name(db: Session, emp_id: int | None) -> str:
 
 
 def update_project(db: Session, p: Principal, pr: Project, d: dict, request: Request) -> None:
+    from app.modules.tasks import voice_notes
+
     if "ends_on" in d and d["ends_on"] is None:
         raise AppError("DEADLINE_REQUIRED", "A project needs a deadline (end date)", 422)
+    draft_notes = voice_notes.validate_draft_ids(db, p, d.get("voice_note_ids") or [], allow_project_id=pr.id) if "voice_note_ids" in d and d["voice_note_ids"] is not None else []
     target_comp = pr.company_id
     if "company_id" in d and d["company_id"] != pr.company_id:
         if not p.can_access_company(d["company_id"]):
@@ -507,12 +652,31 @@ def update_project(db: Session, p: Principal, pr: Project, d: dict, request: Req
     if "progress_pct" in d and d["progress_pct"] != pr.progress_pct:
         before["progress_pct"], after["progress_pct"] = pr.progress_pct, d["progress_pct"]
         pr.progress_pct = d["progress_pct"]
+    if draft_notes:
+        voice_notes.link_to_project(db, p, pr, draft_notes, request)
     if after:
         audit.log(db, p.user.id, "PROJECT_UPDATED", "project", pr.id, before=before, after=after, request=request)
 
 
 def delete_project(db: Session, p: Principal, project_id: int, request: Request) -> None:
+    from app.modules.tasks import attachments as att
+    from app.modules.tasks.models import VoiceNote
+    from app.modules.timetracking.models import TimeCorrection, TimeLog, TimerCheckin
+
     pr = get_project(db, project_id)
+    for vn in db.scalars(select(VoiceNote).where(VoiceNote.project_id == pr.id)):
+        path = att.path_for(vn.stored_key)
+        db.delete(vn)
+        try:
+            if path.exists():
+                path.unlink()
+        except OSError:
+            pass
+    tl_ids = list(db.scalars(select(TimeLog.id).where(TimeLog.project_id == pr.id)))
+    if tl_ids:
+        db.query(TimerCheckin).filter(TimerCheckin.time_log_id.in_(tl_ids)).delete(synchronize_session=False)
+        db.query(TimeCorrection).filter(TimeCorrection.time_log_id.in_(tl_ids)).delete(synchronize_session=False)
+        db.query(TimeLog).filter(TimeLog.id.in_(tl_ids)).delete(synchronize_session=False)
     db.query(ProjectPoint).filter(ProjectPoint.project_id == pr.id).delete()
     db.query(ProjectHead).filter(ProjectHead.project_id == pr.id).delete()
     db.query(ProjectQAMember).filter(ProjectQAMember.project_id == pr.id).delete()
@@ -617,6 +781,7 @@ def assign_point(db: Session, p: Principal, pr: Project, point_id: int, d: dict,
         "start_date": d.get("start_date"), "estimated_hours": d.get("estimated_hours"), "project_id": pr.id,
         "category_id": d.get("category_id"), "type_id": d.get("type_id"),
         "company_id": getattr(pr, "company_id", 1),
+        "voice_note_ids": d.get("voice_note_ids") or [],
     }  # fmt: skip
     task, warnings = service.create_task(db, p, body, request)
     x.task_id = task.id

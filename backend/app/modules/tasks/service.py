@@ -42,10 +42,29 @@ from app.modules.workcal import service as cal
 DEFAULT_ESTIMATE_HOURS = 8  # nobody types an effort estimate any more; this keeps workload numbers defined
 SELF_STATES = ("active", "on_leave")  # employees who can hold tasks
 LEADERSHIP_ROLES = {"owner", "ceo"}
+PEER_LEADER_ROLES = {"ceo", "department_head", "sub_head"}
 
 
 def is_leadership(p: Principal) -> bool:
     return bool(set(p.roles) & LEADERSHIP_ROLES) or getattr(p, "is_owner", False)
+
+
+def can_edit_task(p: Principal, t: Task) -> bool:
+    """CEO and Founder can edit any task in their company; other creators (COO/Head/SubHead) may edit only tasks they created."""
+    if not p.can_access_company(getattr(t, "company_id", 1)):
+        return False
+    if is_leadership(p) and can_manage(p, t, "task.edit"):
+        return True
+    return bool(
+        p.employee is not None
+        and t.assigned_by_id == p.employee.id
+        and (p.has("task.edit") or p.has("task.create"))
+    )
+
+
+def can_delete_task(p: Principal, t: Task) -> bool:
+    """Only CEO and Founder have authority to permanently delete tasks."""
+    return is_leadership(p) and p.can_access_company(getattr(t, "company_id", 1))
 
 
 def z(dt: datetime | None) -> str | None:
@@ -74,6 +93,8 @@ def visible_clause(p: Principal):
             )
         )
     )
+    from app.modules.org.models import DepartmentHead, ReportingRelationship
+
     tests_dept = Task.assignee_id.in_(
         select(Employee.id).where(
             Employee.department_id.in_(
@@ -82,25 +103,36 @@ def visible_clause(p: Principal):
                         Department.qa_employee_id == me,
                         Department.head_employee_id == me,
                         Department.sub_head_employee_id == me,
+                        Department.id.in_(select(DepartmentHead.department_id).where(DepartmentHead.employee_id == me)),
                     )
                 )
             )
         )
     )
+    direct_reports = Task.assignee_id.in_(
+        select(ReportingRelationship.employee_id).where(
+            ReportingRelationship.reports_to_id == me,
+            ReportingRelationship.effective_to.is_(None),
+        )
+    )
     task_qa = Task.id.in_(select(TaskQAMember.task_id).where(TaskQAMember.employee_id == me))
     task_head = Task.id.in_(select(TaskHead.task_id).where(TaskHead.employee_id == me))
+    from app.modules.collab.models import TaskBlocker
+    blocker_owner = Task.id.in_(select(TaskBlocker.task_id).where(TaskBlocker.owner_user_id == p.user.id))
     return and_(
         company_filter,
         or_(
-            Task.assignee_id.in_(ids),
+            and_(Task.assignee_id.in_(ids), or_(Task.due_at.is_not(None), Task.assigned_by_id == me)),
             Task.assigned_by_id == me,
             Task.head_employee_id == me,
             Task.sub_head_employee_id == me,
             task_head,
             Task.qa_employee_id == me,
             task_qa,
+            blocker_owner,
             heads_project,
             tests_dept,
+            direct_reports,
         ),
     )
 
@@ -113,13 +145,20 @@ def get_visible_task(db: Session, p: Principal, task_id: int) -> Task:
     if ids is None:
         return t
     me = p.employee.id if p.employee else -1
+    if t.due_at is None and t.assigned_by_id != me and me not in loop.deadline_head_ids_for_task(db, t):
+        if not (set(p.roles) & {"owner", "ceo", "manager"}):
+            raise NotFound("Task")
     if (
-        t.assignee_id in ids
+        (t.assignee_id in ids and (t.due_at is not None or t.assigned_by_id == me or me in loop.deadline_head_ids_for_task(db, t)))
         or t.assigned_by_id == me
         or t.head_employee_id == me
         or getattr(t, "sub_head_employee_id", None) == me
         or t.qa_employee_id == me
     ):
+        return t
+    if db.scalar(select(TaskHead.task_id).where(TaskHead.task_id == t.id, TaskHead.employee_id == me)):
+        return t
+    if me in loop.deadline_head_ids_for_task(db, t):
         return t
     if db.scalar(select(TaskQAMember.task_id).where(TaskQAMember.task_id == t.id, TaskQAMember.employee_id == me)):
         return t
@@ -137,6 +176,8 @@ def get_visible_task(db: Session, p: Principal, task_id: int) -> Task:
         ) is not None
         if heads_it:
             return t
+    from app.modules.org.models import DepartmentHead
+
     dept_match = db.scalar(
         select(Employee.id).join(Department, Department.id == Employee.department_id).where(
             Employee.id == t.assignee_id,
@@ -144,16 +185,20 @@ def get_visible_task(db: Session, p: Principal, task_id: int) -> Task:
                 Department.qa_employee_id == me,
                 Department.head_employee_id == me,
                 Department.sub_head_employee_id == me,
+                Department.id.in_(select(DepartmentHead.department_id).where(DepartmentHead.employee_id == me)),
             ),
         )
     ) is not None
     if dept_match:
         return t
+    from app.modules.collab.models import TaskBlocker
+    if db.scalar(select(TaskBlocker.id).where(TaskBlocker.task_id == t.id, TaskBlocker.owner_user_id == p.user.id)) is not None:
+        return t
     raise NotFound("Task")
 
 
 def can_manage(p: Principal, t: Task, perm: str) -> bool:
-    """Holds `perm` and the task belongs to someone in that permission's scope, or I created it, or I am responsible head/subhead."""
+    """Holds `perm` and the task belongs to someone in that permission's scope, or I created it, or I am responsible head/subhead/manager in loop."""
     if not p.has(perm):
         return False
     me = p.employee.id if p.employee else -1
@@ -164,12 +209,14 @@ def can_manage(p: Principal, t: Task, perm: str) -> bool:
             return True
         if p.db.scalar(select(TaskHead.task_id).where(TaskHead.task_id == t.id, TaskHead.employee_id == me)):
             return True
+        if perm in ("delay.review", "task.deadline.edit") and loop.is_in_approval_loop(p.db, p, t):
+            return True
     return False
 
 
 def is_peer_head(db: Session, p: Principal, assignee: Employee) -> bool:
-    """Department Heads may hand work to each other (across departments); the Manager and leadership are told."""
-    if not p.has("task.assign") or "department_head" not in p.roles:
+    """Heads, Sub-Heads, and CEO may assign or transfer tasks to each other within shared companies."""
+    if not p.has("task.assign") or not (set(p.roles) & PEER_LEADER_ROLES):
         return False
     from app.modules.notifications.resolver import role_codes
 
@@ -179,11 +226,14 @@ def is_peer_head(db: Session, p: Principal, assignee: Employee) -> bool:
         a_cids = org_models.employee_company_ids(db, assignee)
         if p_cids is not None and a_cids is not None and not (p_cids & a_cids):
             return False
-    return "department_head" in role_codes(db, assignee.user_id)
+    target_roles = role_codes(db, assignee.user_id)
+    if "owner" in target_roles or "admin" in target_roles:
+        return False
+    return bool(target_roles & PEER_LEADER_ROLES)
 
 
 def assert_assignable(db: Session, p: Principal, assignee: Employee | None) -> Employee:
-    """Who may receive a task from this person: in their assign-scope, not above their rank, not themselves."""
+    """Who may receive a task from this person: in their assign-scope or peer leadership (Heads/SubHeads/CEO), not Founder/Admin, not themselves."""
     if assignee is None:
         raise NotFound("Employee")  # outside scope == not found
     from app.modules.org import models as org_models
@@ -191,14 +241,20 @@ def assert_assignable(db: Session, p: Principal, assignee: Employee | None) -> E
     if emp_cids is not None and p.company_ids() is not None:
         if not (emp_cids & set(p.company_ids())):
             raise NotFound("Employee")
-    if not (p.can_see("task.assign", assignee.id) or is_peer_head(db, p, assignee)):
+    peer_allowed = is_peer_head(db, p, assignee)
+    if not (p.can_see("task.assign", assignee.id) or peer_allowed):
         raise NotFound("Employee")  # outside scope == not found
     if p.employee is not None and assignee.id == p.employee.id:
         raise AppError("SELF_ASSIGN_NOT_ALLOWED", "You cannot assign a task to yourself", 422)
+    assignee_roles = set(db.scalars(select(Role.code).join(UserRole, UserRole.role_id == Role.id).where(UserRole.user_id == assignee.user_id)))
+    if "owner" in assignee_roles:
+        raise Forbidden("No one can assign tasks to the Founder")
     user = db.get(User, assignee.user_id)
     if not user.is_active or assignee.status not in SELF_STATES or not assignee.can_receive_tasks:
         raise AppError("ASSIGNEE_UNAVAILABLE", "This person cannot receive tasks right now", 422)
-    if user_max_rank(db, assignee.user_id) > p.rank:
+    if "admin" in assignee_roles:
+        raise Forbidden("The Administrator is not an employee and cannot be assigned tasks")
+    if not peer_allowed and user_max_rank(db, assignee.user_id) > p.rank:
         raise Forbidden("Tasks cannot be assigned upward to someone who outranks you")
     return assignee
 
@@ -222,7 +278,7 @@ def _person(e: Employee | None) -> dict | None:
 
 
 def is_overdue(t: Task, now: datetime | None = None) -> bool:
-    return t.status not in TERMINAL and t.due_at < late_cutoff(now or clock.utcnow())
+    return bool(t.due_at is not None and t.status not in TERMINAL and t.due_at < late_cutoff(now or clock.utcnow()))
 
 
 def task_dict(db: Session, t: Task, assignee: Employee | None = None, assigner: Employee | None = None, detail: bool = False) -> dict:
@@ -244,12 +300,16 @@ def task_dict(db: Session, t: Task, assignee: Employee | None = None, assigner: 
         "qa_members": [_person(db.get(Employee, eid)) for eid in loop.qa_ids(db, t)],
         "project_id": t.project_id, "category_id": t.category_id, "type_id": t.type_id,
         "assigned_at": z(t.assigned_at), "start_date": t.start_date.isoformat() if t.start_date else None,
-        "original_due_at": z(t.original_due_at), "due_at": z(t.due_at), "extension_count": t.extension_count,
+        "original_due_at": z(t.original_due_at), "due_at": z(t.due_at),
+        "deadline_pending": bool(getattr(t, "deadline_pending", False) or t.due_at is None),
+        "extension_count": t.extension_count,
         "estimated_hours": round(t.estimated_seconds / 3600, 2), "progress_pct": t.progress_pct,
         "is_overdue": is_overdue(t, now), "requires_review": t.requires_review, "version": t.version, "review_stage": t.review_stage,
         "acknowledged_at": z(t.acknowledged_at), "completed_at": z(t.completed_at),
     }  # fmt: skip
     if detail:
+        from app.modules.tasks import voice_notes
+
         assignments = db.scalars(select(TaskAssignment).where(TaskAssignment.task_id == t.id).order_by(TaskAssignment.assigned_at.asc())).all()
         history = []
         for a in assignments:
@@ -268,7 +328,8 @@ def task_dict(db: Session, t: Task, assignee: Employee | None = None, assigner: 
                 "assignment_history": history,
                 "project": db.scalar(select(Project.name).where(Project.id == t.project_id)) if t.project_id else None,
                 "category": db.scalar(select(TaskCategory.name).where(TaskCategory.id == t.category_id)) if t.category_id else None,
-                "type": db.scalar(select(TaskType.name).where(TaskType.id == t.type_id)) if t.type_id else None}  # fmt: skip
+                "type": db.scalar(select(TaskType.name).where(TaskType.id == t.type_id)) if t.type_id else None,
+                "voice_notes": voice_notes.list_for_task(db, t.id)}  # fmt: skip
     return out
 
 
@@ -281,6 +342,24 @@ def allowed_actions(p: Principal, t: Task) -> list[str]:
     acts: list[str] = []
     me = p.employee.id if p.employee else -1
     mine = t.assignee_id == me
+    if t.due_at is None or getattr(t, "deadline_pending", False):
+        from app.modules.tasks import deadlines
+
+        if t.status in OPEN_STATUSES:
+            if deadlines.can_set_initial_deadline(p.db, p, t):
+                acts.append("set_deadline")
+            if can_edit_task(p, t):
+                acts.append("edit")
+            is_owner = "owner" in p.roles or getattr(p, "is_owner", False)
+            if not is_owner and can_manage(p, t, "task.reassign"):
+                acts.append("reassign")
+            if can_manage(p, t, "task.priority.change"):
+                acts.append("change_priority")
+            if is_leadership(p) and can_manage(p, t, "task.cancel"):
+                acts.append("cancel")
+        if can_delete_task(p, t):
+            acts.append("delete")
+        return acts
     if mine:  # the employee's own work
         if get_settings().time_tracking:
             running = tq.open_session(p.db, me)
@@ -318,7 +397,7 @@ def allowed_actions(p: Principal, t: Task) -> list[str]:
             if t.verified_at is None:
                 acts.append("verify")
     if t.status in OPEN_STATUSES:
-        if is_leadership(p) and can_manage(p, t, "task.edit"):
+        if can_edit_task(p, t):
             acts.append("edit")
         is_owner = "owner" in p.roles or getattr(p, "is_owner", False)
         if not is_owner and can_manage(p, t, "task.reassign"):
@@ -344,6 +423,8 @@ def allowed_actions(p: Principal, t: Task) -> list[str]:
     pending_for_me = st["escalated"] if delays.is_leadership(p) else st["awaiting_review"]  # CEO/Owner: only what was escalated up
     if pending_for_me and not st["required"] and can_manage(p, t, "delay.review") and not (mine and p.rank < 100):
         acts.append("review_delay")
+    if can_delete_task(p, t):
+        acts.append("delete")
     return acts
 
 
@@ -355,24 +436,27 @@ def _log(db, p, action, t, before=None, after=None, request=None):
 
 
 def create_task(db: Session, p: Principal, d: dict, request: Request) -> tuple[Task, list[str]]:
+    from app.modules.tasks import voice_notes
+
     assignee = assert_assignable(db, p, db.get(Employee, d["assignee_id"]))
+    desc_text = (d.get("description") or "").strip()
+    vn_ids = d.get("voice_note_ids") or []
+    cloned_notes = d.get("_cloned_voice_notes") or []
+    draft_notes = [] if cloned_notes else voice_notes.validate_draft_ids(db, p, vn_ids)
+    if len(desc_text) < 3 and not draft_notes and not cloned_notes:
+        raise AppError("DESCRIPTION_REQUIRED", "Provide a task description (at least 3 characters) or attach a voice note", 422)
     now = clock.utcnow()
     project_id = d.get("project_id")
     due_date = d.get("due_date")
-    if due_date is None:
-        if project_id:
-            pr = db.get(Project, project_id)
-            if pr and pr.ends_on:
-                due_date = pr.ends_on
-            else:
-                due_date = cal.utc_to_local(db, now).date()
-        else:
-            raise AppError("DEADLINE_REQUIRED", "A task without a project needs a deadline date", 422)
-    due = resolve_due(db, due_date)
-    if due <= now:
+    if due_date is None and project_id:
+        pr = db.get(Project, project_id)
+        if pr and pr.ends_on:
+            due_date = pr.ends_on
+    due = resolve_due(db, due_date) if due_date is not None else None
+    if due is not None and due <= now:
         raise AppError("PAST_DEADLINE", "The deadline must be in the future", 422)
     start_date = d.get("start_date") or cal.utc_to_local(db, now).date()
-    if start_date > due_date:
+    if due_date is not None and start_date > due_date:
         raise AppError("INVALID_START_DATE", "Start date cannot be after the deadline", 422)
 
     for model, key, label in ((Project, "project_id", "Project"), (TaskCategory, "category_id", "Category"), (TaskType, "type_id", "Type")):
@@ -406,13 +490,21 @@ def create_task(db: Session, p: Principal, d: dict, request: Request) -> tuple[T
 
     if not project:
         if not head_ids and not head_id and not sub_head_id:
-            dept = db.get(Department, assignee.department_id)
-            if dept:
-                from app.modules.org import models as org_models
-                dl = org_models.department_leaders(db, dept.id)
-                fallback_heads = [h for h in (dl["heads"] + dl["sub_heads"]) if h != assignee.id]
-                if fallback_heads:
-                    head_ids = fallback_heads
+            from app.modules.org import service as org_service
+
+            mediators = org_service.mediator_ids_between(db, p.employee, assignee)
+            if mediators:
+                mediator_set = set(mediators)
+                caller_emp_id = p.employee.id if p.employee else None
+                dept = db.get(Department, assignee.department_id)
+                if dept:
+                    dl = org_models.department_leaders(db, dept.id)
+                    fallback_heads = [
+                        h for h in (dl["heads"] + dl["sub_heads"])
+                        if h != assignee.id and h != caller_emp_id and (caller_emp_id is None or is_leadership(p) or h in mediator_set)
+                    ]
+                    if fallback_heads:
+                        head_ids = fallback_heads
         if not qa_ids:
             dept = db.get(Department, assignee.department_id)
             if dept and dept.qa_employee_id and dept.qa_employee_id != assignee.id:
@@ -443,16 +535,21 @@ def create_task(db: Session, p: Principal, d: dict, request: Request) -> tuple[T
     ttype = db.get(TaskType, d["type_id"]) if d.get("type_id") else None
     instructions = d.get("special_note") or d.get("instructions")
     t = Task(
-        task_no=f"TMP-{now.timestamp()}-{assignee.id}", title=d["title"], description=d["description"],
+        task_no=f"TMP-{now.timestamp()}-{assignee.id}", title=d["title"], description=desc_text,
         instructions=instructions, project_id=d.get("project_id"), department_id=assignee.department_id,
         company_id=company_id, category_id=d.get("category_id"), type_id=d.get("type_id"), assignee_id=assignee.id,
         head_employee_id=head_id, sub_head_employee_id=sub_head_id, qa_employee_id=qa_id, assigned_by_id=creator_emp_id, priority=d["priority"], priority_rank=PRIORITY_RANK[d["priority"]],
         assigned_at=now, start_date=start_date, original_due_at=due, due_at=due,
+        deadline_pending=(due is None), deadline_version=(1 if due is not None else 0),
         estimated_seconds=int(round((d.get("estimated_hours") or DEFAULT_ESTIMATE_HOURS) * 3600)), requires_review=bool(ttype and ttype.requires_review),
     )  # fmt: skip
     db.add(t)
     db.flush()
     t.task_no = f"TSK-{t.id:06d}"
+    if draft_notes:
+        voice_notes.link_to_task(db, p, t, draft_notes, request)
+    elif cloned_notes:
+        voice_notes.clone_for_task(db, p, t, cloned_notes, request)
 
     if head_ids:
         for hid in dict.fromkeys(head_ids):
@@ -465,6 +562,40 @@ def create_task(db: Session, p: Principal, d: dict, request: Request) -> tuple[T
 
     db.add(TaskAssignment(task_id=t.id, assignee_id=assignee.id, assigned_by_id=creator_emp_id, assigned_at=now))
     db.add(TaskStatusHistory(task_id=t.id, from_status=None, to_status="assigned", changed_by_user_id=p.user.id, created_at=now))
+    db.flush()
+
+    if due is None:
+        deadline_heads = loop.deadline_head_ids_for_task(
+            db, t, assigner_emp_id=(p.employee.id if p.employee else None)
+        )
+        if not deadline_heads:
+            code_err = "DEADLINE_REQUIRED" if p.rank < 70 else "DEADLINE_HEAD_REQUIRED"
+            raise AppError(
+                code_err,
+                "This employee does not have any head between you and them — you need to add a deadline.",
+                422,
+            )
+        head_user_ids = [
+            uid for uid in (db.scalar(select(Employee.user_id).where(Employee.id == hid)) for hid in deadline_heads) if uid
+        ]
+        _log(
+            db,
+            p,
+            "TASK_DEADLINE_NEEDED",
+            t,
+            after={
+                "task_no": t.task_no,
+                "title": t.title,
+                "assignee_id": assignee.id,
+                "assignee_name": assignee.full_name,
+                "priority": t.priority,
+                "target_user_ids": head_user_ids,
+                "company_id": company_id,
+            },
+            request=request,
+        )
+        return t, []
+
     db.add(TaskDeadlineHistory(task_id=t.id, deadline_version=1, previous_due_at=None, new_due_at=due,
                                changed_by_user_id=p.user.id, change_type="initial", created_at=now))  # fmt: skip
     _log(db, p, "TASK_CREATED", t, after={"task_no": t.task_no, "title": t.title, "assignee_id": assignee.id,
@@ -477,15 +608,50 @@ def create_task(db: Session, p: Principal, d: dict, request: Request) -> tuple[T
     return t, warnings
 
 
+def create_tasks_for_assignees(db: Session, p: Principal, d: dict, assignee_ids: list[int], request: Request) -> tuple[list[Task], list[str]]:
+    from app.modules.tasks.models import VoiceNote
+
+    unique_ids = list(dict.fromkeys(assignee_ids))
+    if not unique_ids:
+        raise AppError("ASSIGNEE_REQUIRED", "Select at least one person to assign this task to", 422)
+    first_data = {**d, "assignee_id": unique_ids[0]}
+    first_task, all_warnings = create_task(db, p, first_data, request)
+    created = [first_task]
+    if len(unique_ids) > 1:
+        source_notes = (
+            list(db.scalars(select(VoiceNote).where(VoiceNote.task_id == first_task.id).order_by(VoiceNote.id)))
+            if d.get("voice_note_ids")
+            else []
+        )
+        for aid in unique_ids[1:]:
+            next_data = {**d, "assignee_id": aid, "_cloned_voice_notes": source_notes}
+            t_i, w_i = create_task(db, p, next_data, request)
+            created.append(t_i)
+            for w in w_i:
+                if w not in all_warnings:
+                    all_warnings.append(w)
+    return created, all_warnings
+
+
 EDITABLE = ("title", "description", "instructions", "start_date", "project_id", "category_id", "type_id", "estimated_hours",
             "head_employee_id", "sub_head_employee_id", "head_employee_ids", "qa_employee_id", "qa_employee_ids", "company_id")
 
 
 def update_task(db: Session, p: Principal, t: Task, d: dict, request: Request) -> None:
-    if not is_leadership(p) or not can_manage(p, t, "task.edit"):
-        raise Forbidden("Only Owner and CEO have authority to edit tasks")
+    from app.modules.tasks import voice_notes
+
+    if not can_edit_task(p, t):
+        raise Forbidden("Only CEO, Founder, or the task creator can edit this task")
     if t.status not in OPEN_STATUSES:
         raise AppError("TASK_CLOSED", "Completed or cancelled tasks cannot be edited", 409)
+    vn_ids = d.get("voice_note_ids")
+    linked_notes = voice_notes.validate_draft_ids(db, p, vn_ids, allow_task_id=t.id) if vn_ids is not None else []
+    if "description" in d:
+        desc_text = (d["description"] or "").strip()
+        d["description"] = desc_text
+        has_voice = bool(linked_notes) or bool(voice_notes.list_for_task(db, t.id))
+        if len(desc_text) < 3 and not has_voice:
+            raise AppError("DESCRIPTION_REQUIRED", "Provide a task description (at least 3 characters) or keep a voice note attached", 422)
     if "special_note" in d and d["special_note"] is not None:
         d["instructions"] = d["special_note"]
     target_comp = t.company_id
@@ -576,6 +742,8 @@ def update_task(db: Session, p: Principal, t: Task, d: dict, request: Request) -
         if old != v:
             setattr(t, k, v)
             before[k], after[k] = (str(old) if isinstance(old, date) else old), (str(v) if isinstance(v, date) else v)
+    if linked_notes:
+        voice_notes.link_to_task(db, p, t, linked_notes, request)
     if after:
         t.version += 1
         _log(db, p, "TASK_UPDATED", t, before=before, after=after, request=request)
@@ -661,6 +829,114 @@ def acknowledge_task(db: Session, p: Principal, t: Task, request: Request) -> No
     _log(db, p, "TASK_ACKNOWLEDGED", t, request=request)
 
 
+def delete_task(db: Session, p: Principal, t: Task, request: Request) -> None:
+    """Permanently delete a task and its child records (CEO and Founder only)."""
+    if not can_delete_task(p, t):
+        raise Forbidden("Only CEO and Founder have authority to delete tasks")
+
+    from app.modules.collab.models import CommentMention, TaskBlocker, TaskBlockerEvent, TaskComment
+    from app.modules.notifications.models import ReminderLog
+    from app.modules.tasks import attachments as att
+    from app.modules.tasks import deadlines
+    from app.modules.tasks.models import (
+        DelayReason,
+        DelayReview,
+        ProjectPoint,
+        TaskAttachment,
+        TaskCompletionAssurance,
+        TaskOwnership,
+        TaskRevert,
+        TaskUpdate,
+        TaskVerification,
+        VoiceNote,
+    )
+    from app.modules.timetracking.models import TimeCorrection, TimeLog, TimerCheckin
+
+    task_id = t.id
+    assignee_id = t.assignee_id
+    project_id = t.project_id
+    snapshot = {"task_no": t.task_no, "title": t.title, "assignee_id": assignee_id, "project_id": project_id}
+
+    # Unlink project points referencing this task so they become assignable again.
+    db.query(ProjectPoint).filter(ProjectPoint.task_id == task_id).update({"task_id": None}, synchronize_session=False)
+
+    # Clear discussion mentions and threaded comments (self-FK parent_id first).
+    cmt_ids = list(db.scalars(select(TaskComment.id).where(TaskComment.task_id == task_id)))
+    if cmt_ids:
+        db.query(CommentMention).filter(CommentMention.comment_id.in_(cmt_ids)).delete(synchronize_session=False)
+        db.query(TaskComment).filter(TaskComment.task_id == task_id).update({"parent_id": None}, synchronize_session=False)
+        db.query(TaskComment).filter(TaskComment.task_id == task_id).delete(synchronize_session=False)
+
+    # Clear blockers & blocker events.
+    blk_ids = list(db.scalars(select(TaskBlocker.id).where(TaskBlocker.task_id == task_id)))
+    if blk_ids:
+        db.query(TaskBlockerEvent).filter(TaskBlockerEvent.blocker_id.in_(blk_ids)).delete(synchronize_session=False)
+        db.query(TaskBlocker).filter(TaskBlocker.task_id == task_id).delete(synchronize_session=False)
+
+    # Clear deadline reviews, extensions, delay reasons, deadline history (respecting FK order).
+    dr_ids = list(db.scalars(select(DelayReason.id).where(DelayReason.task_id == task_id)))
+    tdh_ids = list(db.scalars(select(TaskDeadlineHistory.id).where(TaskDeadlineHistory.task_id == task_id)))
+    if dr_ids:
+        db.query(DelayReview).filter(DelayReview.delay_reason_id.in_(dr_ids)).delete(synchronize_session=False)
+    if tdh_ids:
+        db.query(DelayReview).filter(DelayReview.deadline_history_id.in_(tdh_ids)).delete(synchronize_session=False)
+    db.query(ExtensionRequest).filter(ExtensionRequest.task_id == task_id).delete(synchronize_session=False)
+    db.query(TaskDeadlineHistory).filter(TaskDeadlineHistory.task_id == task_id).update({"delay_reason_id": None}, synchronize_session=False)
+    db.query(DelayReason).filter(DelayReason.task_id == task_id).delete(synchronize_session=False)
+    db.query(TaskDeadlineHistory).filter(TaskDeadlineHistory.task_id == task_id).delete(synchronize_session=False)
+
+    # Clear time tracking rows.
+    tl_ids = list(db.scalars(select(TimeLog.id).where(TimeLog.task_id == task_id)))
+    if tl_ids:
+        db.query(TimerCheckin).filter(TimerCheckin.time_log_id.in_(tl_ids)).delete(synchronize_session=False)
+        db.query(TimeCorrection).filter(TimeCorrection.time_log_id.in_(tl_ids)).delete(synchronize_session=False)
+    db.query(TimeCorrection).filter(TimeCorrection.task_id == task_id).delete(synchronize_session=False)
+    db.query(TimeLog).filter(TimeLog.task_id == task_id).delete(synchronize_session=False)
+
+    # Clear notifications reminder log, attachments, voice notes & disk files.
+    db.query(ReminderLog).filter(ReminderLog.task_id == task_id).delete(synchronize_session=False)
+    for a in db.scalars(select(TaskAttachment).where(TaskAttachment.task_id == task_id)):
+        path = att.path_for(a.stored_key)
+        db.delete(a)
+        try:
+            if path.exists():
+                path.unlink()
+        except OSError:
+            pass
+    for vn in db.scalars(select(VoiceNote).where(VoiceNote.task_id == task_id)):
+        path = att.path_for(vn.stored_key)
+        db.delete(vn)
+        try:
+            if path.exists():
+                path.unlink()
+        except OSError:
+            pass
+
+    for model in (
+        TaskQAMember,
+        TaskHead,
+        TaskAssignment,
+        TaskStatusHistory,
+        TaskUpdate,
+        TaskCompletionAssurance,
+        TaskVerification,
+        TaskRevert,
+        TaskOwnership,
+    ):
+        db.query(model).filter(model.task_id == task_id).delete(synchronize_session=False)
+
+    audit.log(db, p.user.id, "TASK_DELETED", "task", task_id, before=snapshot, request=request)
+    db.delete(t)
+    db.flush()
+    deadlines.sync_employee_miss_count(db, assignee_id)
+    if project_id:
+        from app.modules.tasks import projects as proj
+
+        pr = db.get(Project, project_id)
+        if pr:
+            proj.check_ready(db, pr)
+
+
 # ------------------------------------------------------------------ queries
 
 
@@ -692,21 +968,22 @@ def list_tasks(db: Session, p: Principal, f: dict, page: int, page_size: int) ->
             turns.append(Task.review_stage == "leadership")
         stmt = stmt.where(Task.status == "under_review", or_(*turns)) if turns else stmt.where(false())
     if f.get("overdue") is True:
-        stmt = stmt.where(Task.due_at < late_cutoff(now), Task.status.notin_(TERMINAL))
+        stmt = stmt.where(Task.due_at.is_not(None), Task.due_at < late_cutoff(now), Task.status.notin_(TERMINAL))
     if f.get("open") is True:
         stmt = stmt.where(Task.status.in_(OPEN_STATUSES))
     if f.get("due_from"):
-        stmt = stmt.where(Task.due_at >= cal.local_to_utc(db, datetime.combine(f["due_from"], time.min)))
+        stmt = stmt.where(Task.due_at.is_not(None), Task.due_at >= cal.local_to_utc(db, datetime.combine(f["due_from"], time.min)))
     if f.get("due_to"):
-        stmt = stmt.where(Task.due_at < cal.local_to_utc(db, datetime.combine(f["due_to"] + timedelta(days=1), time.min)))
+        stmt = stmt.where(Task.due_at.is_not(None), Task.due_at < cal.local_to_utc(db, datetime.combine(f["due_to"] + timedelta(days=1), time.min)))
     if f.get("q"):
         like = f"%{f['q'].strip()}%"
         stmt = stmt.where(or_(Task.title.like(like), Task.task_no.like(like)))
     total = db.scalar(select(func.count()).select_from(stmt.subquery()))
     closed = case((Task.status.in_(TERMINAL), 1), else_=0)
-    overdue = case((and_(Task.due_at < late_cutoff(now), Task.status.notin_(TERMINAL)), 1), else_=0)
-    # Priority engine: open before closed, overdue first, then priority, then earliest deadline.
-    rows = db.execute(stmt.order_by(closed, overdue.desc(), Task.priority_rank, Task.due_at, Task.id)
+    pending_dl = case((Task.due_at.is_(None), 0), else_=1)  # awaiting-deadline tasks float to top for Head visibility
+    overdue = case((and_(Task.due_at.is_not(None), Task.due_at < late_cutoff(now), Task.status.notin_(TERMINAL)), 1), else_=0)
+    # Priority engine: awaiting deadline / open before closed, overdue first, then priority, then earliest deadline.
+    rows = db.execute(stmt.order_by(closed, overdue.desc(), pending_dl, Task.priority_rank, Task.due_at, Task.id)
                       .offset((page - 1) * page_size).limit(page_size)).all()  # fmt: skip
     from app.modules.tasks import delays
 
@@ -741,9 +1018,31 @@ def workload(db: Session, p: Principal, company_id: int | None = None) -> list[d
     """People you can assign to, with their load (see _workload_rows)."""
     ids = p.scope_employee_ids("task.assign")
     q = select(Employee).where(Employee.status.in_(SELF_STATES), Employee.can_receive_tasks.is_(True))
+
+    # Exclude system Admin (admin is not an employee) and Founder (no one assigns tasks to Founder)
+    non_assignable = select(UserRole.user_id).join(Role, Role.id == UserRole.role_id).where(Role.code.in_(["admin", "owner"]))
+    q = q.where(Employee.user_id.not_in(non_assignable))
+
+    caller_is_peer_leader = bool(set(p.roles) & PEER_LEADER_ROLES)
+    peer_users = select(UserRole.user_id).join(Role, Role.id == UserRole.role_id).where(Role.code.in_(list(PEER_LEADER_ROLES)))
+
+    # Exclude anyone who outranks the assigner (except peer leadership group {ceo, department_head, sub_head})
+    outranking = select(UserRole.user_id).join(Role, Role.id == UserRole.role_id).where(Role.rank > p.rank)
+    if caller_is_peer_leader:
+        q = q.where(Employee.user_id.not_in(outranking) | Employee.user_id.in_(peer_users))
+    else:
+        q = q.where(Employee.user_id.not_in(outranking))
+
+    # Exclude self (self-assignment is not allowed)
+    if p.employee is not None:
+        q = q.where(Employee.id != p.employee.id)
+
     if ids is not None:
-        peers = select(Employee.id).join(UserRole, UserRole.user_id == Employee.user_id).join(Role, Role.id == UserRole.role_id).where(Role.code == "department_head") if "department_head" in p.roles else None
-        q = q.where(Employee.id.in_(ids) | Employee.id.in_(peers)) if peers is not None else q.where(Employee.id.in_(ids))
+        if caller_is_peer_leader:
+            peers = select(Employee.id).where(Employee.user_id.in_(peer_users))
+            q = q.where(Employee.id.in_(ids) | Employee.id.in_(peers))
+        else:
+            q = q.where(Employee.id.in_(ids))
     if company_id is not None:
         from app.modules.org.models import EmployeeCompany
         q = q.where(
@@ -791,6 +1090,7 @@ def _workload_rows(db: Session, p: Principal, people: list[Employee]) -> list[di
     horizon_utc = cal.local_to_utc(db, datetime.combine(today + timedelta(days=7), time.min))
     working_days = [d for d in (today + timedelta(days=i) for i in range(7)) if cal.is_working_day(db, d)]
     from app.modules.workcal.models import EmployeeLeave
+    from app.modules.org import service as org_service
 
     leaves = db.scalars(select(EmployeeLeave).where(EmployeeLeave.employee_id.in_(pid), EmployeeLeave.status == "approved",
                                                     EmployeeLeave.to_date >= today, EmployeeLeave.from_date <= today + timedelta(days=6))).all()  # fmt: skip
@@ -808,9 +1108,9 @@ def _workload_rows(db: Session, p: Principal, people: list[Employee]) -> list[di
             hours_all += r.estimated_seconds / 3600
             h = max(0, r.estimated_seconds - worked.get(r.id, 0)) / 3600  # what is still left to do
             remaining_all += h
-            if r.due_at < late_cutoff(now):
+            if r.due_at is not None and r.due_at < late_cutoff(now):
                 overdue += 1
-            if r.due_at < horizon_utc:  # overdue + due within the next 7 days
+            if r.due_at is not None and r.due_at < horizon_utc:  # overdue + due within the next 7 days
                 due7 += 1
                 hours7 += h
         my_leaves = [lv for lv in leaves if lv.employee_id == e.id]
@@ -821,6 +1121,7 @@ def _workload_rows(db: Session, p: Principal, people: list[Employee]) -> list[di
             "employee_id": e.id, "full_name": e.full_name, "job_title": e.job_title, "department_id": e.department_id,
             "department": depts.get(e.department_id), "on_leave": e.status == "on_leave",
             "is_me": bool(p.employee and p.employee.id == e.id),
+            "has_head": org_service.employee_has_head(db, e, assigner_emp=p.employee),
             "open_tasks": len(mine), "overdue_tasks": overdue, "due_next_7_days": due7,
             "by_status": by_status, "by_priority": by_priority,
             "open_estimated_hours": round(hours_all, 1), "open_remaining_hours": round(remaining_all, 1),

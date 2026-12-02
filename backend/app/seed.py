@@ -45,17 +45,19 @@ def seed_core(db: Session) -> None:
 def create_user_employee(
     db: Session, email: str, password: str, full_name: str, code: str, dept_code: str,
     role_code: str, job_title: str | None = None, must_change: bool = False,
+    company_id: int | None = None,
 ) -> Employee:  # fmt: skip
     validate_password_policy(password)
     user = User(email=email.lower(), password_hash=hash_password(password), must_change_password=must_change)
     db.add(user)
     db.flush()
     dept = db.scalar(select(Department).where(Department.code == dept_code))
-    emp = Employee(user_id=user.id, employee_code=code, full_name=full_name, department_id=dept.id, job_title=job_title)
+    cid = company_id or getattr(dept, "company_id", None) or 1
+    emp = Employee(user_id=user.id, employee_code=code, full_name=full_name, department_id=dept.id, job_title=job_title, company_id=cid)
     db.add(emp)
     role = db.scalar(select(Role).where(Role.code == role_code))
     db.add(UserRole(user_id=user.id, role_id=role.id))
-    if role_code == "admin":  # the Admin runs the system; they are not given tasks
+    if role_code in ("admin", "owner"):  # Admin and Founder run the system/company; they do not receive tasks
         emp.can_receive_tasks = False
     db.flush()
     return emp

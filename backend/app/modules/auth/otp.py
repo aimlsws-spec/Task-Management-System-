@@ -200,19 +200,27 @@ def verify(db: Session, challenge: str, code: str, request: Request | None = Non
     """Check the code. Returns (user, purpose). Wrong codes are counted; too many kills the challenge."""
     s, now = get_settings(), clock.utcnow()
     row = _row(db, challenge)
-    if row is None or row.used_at is not None or row.expires_at <= now or row.attempts >= s.otp_max_attempts:
-        raise Unauthorized(BAD)
+    if row is None or row.used_at is not None:
+        raise AppError("OTP_INVALID", "This verification code is no longer active. Please go back and sign in again for a fresh code.", 401)
+    if row.expires_at <= now:
+        raise AppError("OTP_EXPIRED", "Your 6-digit code has expired. Click Resend Code or sign in again.", 401)
+    if row.attempts >= s.otp_max_attempts:
+        raise AppError("OTP_LOCKED", "Too many incorrect verification attempts. Please sign in again to get a new code.", 401)
     user = db.get(User, row.user_id)
     if user is None or not user.is_active:
-        raise Unauthorized(BAD)
+        raise AppError("ACCOUNT_INACTIVE", "This account is deactivated. Contact your Founder, CEO, or Administrator.", 401)
     if not hmac.compare_digest(row.code_hash, _code_hash(row.challenge_hash, code)):
         row.attempts += 1
-        if row.attempts >= s.otp_max_attempts:
+        just_locked = row.attempts >= s.otp_max_attempts
+        if just_locked:
             row.used_at = now
             audit.log(db, user.id, "AUTH_OTP_LOCKED", "user", user.id, request=request)
         audit.log(db, user.id, "AUTH_OTP_FAILED", "user", user.id, request=request)
         db.commit()  # keep the counter although we raise
-        raise Unauthorized(BAD)
+        if just_locked:
+            raise AppError("OTP_LOCKED", "Too many incorrect attempts. Please go back and sign in again to get a new code.", 401)
+        remaining = s.otp_max_attempts - row.attempts
+        raise AppError("OTP_INCORRECT", f"Incorrect verification code. Please check your email and try again ({remaining} attempt(s) left).", 401)
     row.used_at = now
     return user, row.purpose
 

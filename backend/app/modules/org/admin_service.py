@@ -27,7 +27,13 @@ def delete_department(db: Session, p: Principal, dept: Department, request: Requ
         raise Conflict("DEPARTMENT_NOT_EMPTY", "Move or remove its employees first (or deactivate the department instead)")
     if db.scalar(select(func.count(Department.id)).where(Department.parent_id == dept.id)):
         raise Conflict("DEPARTMENT_HAS_CHILDREN", "Delete or move its sub-departments first")
+    from app.modules.org.models import DepartmentCompany, DepartmentHead, OrgPosition, RoleInvite
+
     db.query(ManagerDepartment).filter(ManagerDepartment.department_id == dept.id).delete()
+    db.query(DepartmentHead).filter(DepartmentHead.department_id == dept.id).delete()
+    db.query(DepartmentCompany).filter(DepartmentCompany.department_id == dept.id).delete()
+    db.query(OrgPosition).filter(OrgPosition.department_id == dept.id).update({"department_id": None})
+    db.query(RoleInvite).filter(RoleInvite.department_id == dept.id).update({"department_id": None})
     audit.log(db, p.user.id, "DEPARTMENT_DELETED", "department", dept.id,
               before={"name": dept.name, "code": dept.code}, request=request)  # fmt: skip
     db.delete(dept)
@@ -77,16 +83,29 @@ def signup(
     role = db.scalar(select(Role).where(Role.code == "employee"))
     if holding is None or role is None:
         raise AppError("SETUP_INCOMPLETE", "Organization is not set up yet. Contact your administrator.", 503)
+    inv = invites.find_unclaimed(db, email)
+    target_company_id = getattr(inv, "company_id", None) if inv else company_id
+    if target_company_id is None:
+        active_companies = db.scalars(select(Company.id).where(Company.is_active.is_(True))).all()
+        if len(active_companies) == 1:
+            target_company_id = active_companies[0]
+
     user = User(email=email, password_hash=hash_password(password), must_change_password=False)
     db.add(user)
     db.flush()
-    emp = Employee(user_id=user.id, employee_code=codes.generate(db), full_name=full_name, department_id=holding.id,
-                   status=PENDING, joined_on=date.today())  # fmt: skip
+    emp = Employee(
+        user_id=user.id,
+        employee_code=codes.generate(db),
+        full_name=full_name,
+        department_id=holding.id,
+        company_id=target_company_id,
+        status=PENDING,
+        joined_on=date.today(),
+    )
     db.add(emp)
     db.add(UserRole(user_id=user.id, role_id=role.id))
     db.flush()
 
-    inv = invites.find_unclaimed(db, email)
     if inv is not None:  # the Admin / CEO registered this email for a role (ADR 002)
         invites.apply_at_signup(db, inv, user, emp, request)
         names = list(db.scalars(select(Role.name).join(UserRole, UserRole.role_id == Role.id).where(UserRole.user_id == user.id)))
@@ -186,6 +205,41 @@ def signup(
         },
         request=request,
     )
+    return emp
+
+
+def founder_signup(
+    db: Session,
+    full_name: str,
+    email: str,
+    password: str,
+    request: Request | None,
+) -> Employee:
+    """Create a brand-new Founder account (owner role). No company required at registration time."""
+    email = email.strip().lower()
+    if db.scalar(select(User.id).where(User.email == email)):
+        raise Conflict("EMAIL_EXISTS", "An account with this email already exists. Try signing in.")
+    validate_password_policy(password)
+    holding = db.scalar(select(Department).where(Department.code == UNASSIGNED_CODE))
+    owner_role = db.scalar(select(Role).where(Role.code == "owner"))
+    if holding is None or owner_role is None:
+        raise AppError("SETUP_INCOMPLETE", "System is not initialised yet. Contact the administrator.", 503)
+    user = User(email=email, password_hash=hash_password(password), must_change_password=False)
+    db.add(user)
+    db.flush()
+    emp = Employee(
+        user_id=user.id,
+        employee_code=codes.generate(db),
+        full_name=full_name,
+        department_id=holding.id,
+        status="active",
+        joined_on=date.today(),
+    )
+    db.add(emp)
+    db.add(UserRole(user_id=user.id, role_id=owner_role.id))
+    db.flush()
+    audit.log(db, user.id, "FOUNDER_SIGNUP", "employee", emp.id,
+              after={"email": email, "full_name": full_name}, request=request)
     return emp
 
 

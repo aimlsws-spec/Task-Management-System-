@@ -19,6 +19,7 @@ from app.modules.notifications.router import router as notifications_router
 from app.modules.org.companies_router import router as companies_router
 from app.modules.org.router import router as org_router
 from app.modules.rbac.router import router as rbac_router
+from app.modules.reminders.router import router as reminders_router
 from app.modules.reports.router import router as reports_router
 from app.modules.tasks.accountability_router import router as accountability_router
 from app.modules.tasks.projects_router import router as projects_router
@@ -57,7 +58,7 @@ def create_app() -> FastAPI:
         response.headers["X-Request-ID"] = request.state.request_id
         response.headers["X-Content-Type-Options"] = "nosniff"
         path = request.url.path
-        if path.startswith("/api"):
+        if path.startswith("/api") and not path.startswith("/api/v1/companies/logos/"):
             response.headers["Cache-Control"] = "no-store"
         if s.mail_after_request and response.status_code < 400 and path.startswith("/api/v1"):
             should_kick = False
@@ -76,14 +77,14 @@ def create_app() -> FastAPI:
         return response
 
     api = APIRouter(prefix="/api/v1")
-    for r in (ai_router, auth_router, org_router, companies_router, rbac_router, workcal_router, audit_router, tasks_router, projects_router, accountability_router, time_router, notifications_router, collab_router, reports_router):
+    for r in (ai_router, auth_router, org_router, companies_router, rbac_router, workcal_router, audit_router, tasks_router, projects_router, accountability_router, time_router, notifications_router, collab_router, reports_router, reminders_router):
         api.include_router(r)
     app.include_router(api)
 
     @app.get("/healthz", include_in_schema=False)
     def healthz():
-        ok, msg = dbguard.check()
-        return {"status": "ok", "database": "ok" if ok else "outdated", **({} if ok else {"message": msg})}
+        status_code, payload = dbguard.live_health()
+        return JSONResponse(payload, status_code=status_code)
 
     # One address for everything: when a `frontend/` folder (the built website) sits next to `app/`, this app serves it too.
     default_site = Path(__file__).resolve().parents[1] / "frontend"

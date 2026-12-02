@@ -1,10 +1,11 @@
-from datetime import datetime
+from datetime import date, datetime
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
     Computed,
+    Date,
     ForeignKey,
     Index,
     Integer,
@@ -28,12 +29,16 @@ class TimeLog(Base):
         # means the DATABASE itself refuses a second open timer for the same employee (MySQL has no partial indexes).
         UniqueConstraint("active_employee_key", name="uq_tl_one_active"),
         Index("ix_tl_task", "task_id"),
+        Index("ix_tl_project", "project_id"),
         Index("ix_tl_emp", "employee_id", "started_at"),
+        Index("ix_tl_emp_date", "employee_id", "work_date"),
     )
 
     id: Mapped[int] = mapped_column(PK, primary_key=True)
-    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id"))
+    task_id: Mapped[int | None] = mapped_column(ForeignKey("tasks.id"), nullable=True)
+    project_id: Mapped[int | None] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=True)
     employee_id: Mapped[int] = mapped_column(ForeignKey("employees.id"))
+    work_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     started_at: Mapped[datetime] = mapped_column(UTCDateTime)
     ended_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)  # set when the session closes

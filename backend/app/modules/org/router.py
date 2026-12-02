@@ -11,7 +11,7 @@ from app.modules.audit import service as audit
 from app.modules.auth.models import User
 from app.modules.auth.service import revoke_all_sessions
 from app.modules.notifications import direct
-from app.modules.org import admin_service, invites, service
+from app.modules.org import admin_service, invites, positions, service
 from app.modules.org import models as org_models
 from app.modules.org.admin_service import UNASSIGNED_CODE
 from app.modules.org.models import Company, Department, Employee, ReportingRelationship
@@ -265,7 +265,7 @@ def list_employees(
 
     total = p.db.scalar(select(func.count()).select_from(stmt.subquery()))
     rows = p.db.scalars(stmt.order_by(Employee.full_name).offset((page - 1) * page_size).limit(page_size)).all()
-    return {"items": [service.employee_dict(p.db, e) for e in rows], "total": total, "page": page, "page_size": page_size}
+    return {"items": [service.employee_dict(p.db, e, assigner_emp=p.employee) for e in rows], "total": total, "page": page, "page_size": page_size}
 
 
 @router.post("/employees", status_code=201)
@@ -414,9 +414,12 @@ def reject_employee(emp_id: int, request: Request, p: Principal = Depends(requir
 # ---------------- role emails (Admin) ----------------
 class RoleInviteIn(Strict):
     email: EmailStr
-    role_code: str = Field(min_length=2, max_length=50)
+    role_code: str = Field("auto", min_length=2, max_length=50)
     company_id: int | None = None
     department_id: int | None = None
+    post_name: str | None = Field(None, max_length=100)
+    position_id: int | None = None
+    reports_to_employee_id: int | None = None
 
 
 @router.get("/role-invites")
@@ -436,6 +439,9 @@ def create_role_invite(body: RoleInviteIn, request: Request, p: Principal = Depe
             request,
             company_id=body.company_id,
             department_id=body.department_id,
+            post_name=body.post_name,
+            position_id=body.position_id,
+            reports_to_employee_id=body.reports_to_employee_id,
         ),
     )
 
@@ -483,4 +489,51 @@ def relationships(employee_id: int, p: Principal = Depends(require("employee.vie
 
 @router.post("/hierarchy/relationships", status_code=204)
 def change_manager(body: ManagerIn, request: Request, p: Principal = Depends(require("hierarchy.manage"))):
+    if p.employee is not None and body.employee_id == p.employee.id:
+        raise Forbidden("You cannot change your own reporting line")
     service.set_manager(p.db, p, body.employee_id, body.reports_to_id, request)
+
+
+class OrgPositionIn(Strict):
+    company_id: int | None = None
+    title: str = Field(min_length=2, max_length=120)
+    role_code: str = Field("employee", min_length=2, max_length=30)
+    department_id: int | None = None
+    parent_position_id: int | None = None
+    reports_to_employee_id: int | None = None
+    assigned_employee_id: int | None = None
+    sort_order: int = 0
+
+
+class OrgPositionPatch(Strict):
+    title: str | None = Field(None, min_length=2, max_length=120)
+    role_code: str | None = Field(None, min_length=2, max_length=30)
+    department_id: int | None = None
+    parent_position_id: int | None = None
+    reports_to_employee_id: int | None = None
+    assigned_employee_id: int | None = None
+    sort_order: int | None = None
+
+
+@router.get("/hierarchy/positions")
+def list_hierarchy_positions(company_id: int | None = None, p: Principal = Depends(get_principal)):
+    if not (p.has("hierarchy.manage") or p.has("employee.manage") or p.has("employee.view")):
+        raise Forbidden("You do not have permission to view organization hierarchy positions")
+    return positions.list_positions(p.db, p, company_id=company_id)
+
+
+@router.post("/hierarchy/positions", status_code=201)
+def create_hierarchy_position(body: OrgPositionIn, request: Request, p: Principal = Depends(require("hierarchy.manage"))):
+    pos = positions.create_position(p.db, p, body.model_dump(), request)
+    return positions.position_dict(p.db, pos)
+
+
+@router.patch("/hierarchy/positions/{position_id}")
+def update_hierarchy_position(position_id: int, body: OrgPositionPatch, request: Request, p: Principal = Depends(require("hierarchy.manage"))):
+    pos = positions.update_position(p.db, p, position_id, body.model_dump(exclude_unset=True), request)
+    return positions.position_dict(p.db, pos)
+
+
+@router.delete("/hierarchy/positions/{position_id}", status_code=204)
+def delete_hierarchy_position(position_id: int, request: Request, p: Principal = Depends(require("hierarchy.manage"))):
+    positions.delete_position(p.db, p, position_id, request)

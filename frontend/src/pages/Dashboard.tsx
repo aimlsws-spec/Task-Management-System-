@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { Link, Navigate, useNavigate, useSearchParams } from "react-router-dom";
 import { Building2, FolderPlus, Network, PlusCircle, ShieldCheck, UserPlus, Users } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Badge, Button, Card, PageHeader, Select } from "@/components/ui";
-import { fmtDay, LevelBadge, OverdueBadge, PriorityChip, StatusBadge, type DelayQueue, type TaskPage, type Workload } from "@/components/task-ui";
+import { fmtDay, fmtDuration, LevelBadge, OverdueBadge, PriorityChip, StatusBadge, type DailySummaryResponse, type DelayQueue, type TaskPage, type Workload } from "@/components/task-ui";
 import { OverviewPanel } from "@/components/Overview";
+import { DeadlineMissModal, type EmployeeMissHistory } from "@/components/DeadlineMissModal";
 import { AdminDashboard } from "@/components/AdminDashboard";
 import { OrgHierarchyTree } from "@/components/OrgHierarchyTree";
 import { PendingApprovalsCard } from "@/components/PendingApprovalsCard";
@@ -23,8 +24,9 @@ export function Dashboard() {
   const name = me?.employee?.full_name ?? me?.user.email;
   const isOwner = Boolean(me?.roles?.includes("owner"));
   const isCEO = Boolean(me?.roles?.includes("ceo"));
+  const isManager = Boolean(me?.roles?.includes("manager") && !isOwner && !isCEO);
   const isAdmin = Boolean(me?.roles?.includes("admin"));
-  const isLeadership = isOwner || isCEO;
+  const isLeadership = isOwner || isCEO || isManager;
 
   const [showAddEmployee, setShowAddEmployee] = useState(false);
   const [hierCompanyId, setHierCompanyId] = useState("");
@@ -45,9 +47,14 @@ export function Dashboard() {
 
   const hierCidNum = effectiveHierCompanyId ? Number(effectiveHierCompanyId) : undefined;
 
-  // Admin cannot access the Owner Panel and has no task authority, so Admin always sees AdminDashboard
+  // Admin cannot access the Founder Panel and has no task authority, so Admin always sees AdminDashboard
   if ((isAdmin && !isOwner) || !can("task.view")) {
     return <AdminDashboard name={name} />;
+  }
+
+  // When Founder has no companies, guide them immediately to establish their first company
+  if (isOwner && companiesQ.isSuccess && (!companiesQ.data || companiesQ.data.length === 0)) {
+    return <Navigate to="/companies" replace />;
   }
 
   const activePanel = params.get("panel") || "owner";
@@ -62,17 +69,17 @@ export function Dashboard() {
               onClick={() => setParams({ panel: "owner" })}
               className="flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900 transition-colors"
             >
-              <span>👑</span> Owner Executive Panel
+              <span>👑</span> Founder Panel
             </button>
             <button
               type="button"
               onClick={() => setParams({ panel: "admin" })}
               className="flex items-center gap-2 rounded-lg bg-white px-3.5 py-1.5 text-xs font-semibold text-indigo-700 shadow-sm"
             >
-              <span>⚙️</span> Admin Panel
+              <span>⚙️</span> System Control
             </button>
           </div>
-          <span className="text-xs font-medium text-slate-500">Highest authority: viewing System Administration</span>
+          <span className="text-xs font-medium text-slate-500">Founder System Overview & Administration</span>
         </div>
         <AdminDashboard name={name} />
       </div>
@@ -86,12 +93,19 @@ export function Dashboard() {
           title={`Welcome, ${name?.split(" ")[0]}`}
           subtitle={
             isOwner
-              ? "Owner Executive Overview & System Control"
+              ? "Founder Executive Overview & System Control"
               : isCEO
               ? "CEO Executive Overview & Company Management"
+              : isManager
+              ? "COO Operations Overview, Team Hierarchy & Department Management"
               : "Here is what needs you today."
           }
         />
+        {isManager && !isOwner && !isCEO && (
+          <div className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-50 px-3.5 py-1.5 border border-indigo-200 text-xs font-semibold text-indigo-700 shadow-sm">
+            <span>⚡</span> {me?.employee?.job_title?.toUpperCase().includes("COO") ? "COO Panel" : "Manager Panel"}
+          </div>
+        )}
         {isCEO && !isOwner && (
           <div className="inline-flex items-center gap-1.5 rounded-xl bg-purple-50 px-3.5 py-1.5 border border-purple-200 text-xs font-semibold text-purple-700 shadow-sm">
             <span>💼</span> CEO Executive Panel
@@ -104,14 +118,14 @@ export function Dashboard() {
               onClick={() => setParams({ panel: "owner" })}
               className="flex items-center gap-2 rounded-lg bg-white px-3.5 py-1.5 text-xs font-semibold text-indigo-700 shadow-sm"
             >
-              <span>👑</span> Owner Executive Panel
+              <span>👑</span> Founder Panel
             </button>
             <button
               type="button"
               onClick={() => setParams({ panel: "admin" })}
               className="flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900 transition-colors"
             >
-              <span>⚙️</span> Admin Panel
+              <span>⚙️</span> System Control
             </button>
           </div>
         )}
@@ -126,7 +140,7 @@ export function Dashboard() {
                 <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white font-bold text-xs shadow-sm">⚡</span>
                 <div>
                   <div className="text-xs font-semibold uppercase tracking-wider text-indigo-700">Quick Actions</div>
-                  <div className="text-xs text-slate-500">Fast action tabs for Owner & CEO panels</div>
+                  <div className="text-xs text-slate-500">Fast action tabs for Founder & CEO panels</div>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -182,6 +196,7 @@ export function Dashboard() {
         <ReviewWaiting />
         {can("task.assign") && <Attention />}
         {me?.permissions["task.view"] !== "self" && <OverviewPanel />}
+        {isLeadership && <RecentLeadershipActivity tz={me?.user.timezone} />}
         <MyDay />
 
         {/* Executive Management Section: Hub Cards & Live Hierarchy at end of Dashboard */}
@@ -189,7 +204,11 @@ export function Dashboard() {
           <div className="space-y-5 pt-6 border-t border-slate-200/90">
             <div className="flex items-center gap-2">
               <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                {isOwner ? "Owner Operations & Organization Structure" : "CEO Operations & Organization Structure"}
+                {isOwner
+                  ? "Founder Operations & Organization Structure"
+                  : isCEO
+                  ? "CEO Operations & Organization Structure"
+                  : "COO / Manager Operations & Organization Structure"}
               </span>
               <div className="h-px flex-1 bg-slate-200" />
             </div>
@@ -301,11 +320,11 @@ export function Dashboard() {
                   </div>
                 </div>
                 <div className="mt-2 text-base font-bold text-slate-900">
-                  {isOwner ? "Companies & CEOs" : "Company Scope"}
+                  {isOwner ? "Companies & Leadership" : "Company Scope"}
                 </div>
                 <p className="mt-1 text-xs text-slate-500">
                   {isOwner
-                    ? "Add companies, appoint CEOs, and authorize company-specific management."
+                    ? "Add companies, authorize executive leadership, and manage cross-company operations."
                     : "Manage your assigned company operations, team hierarchy, and AI memory."}
                 </p>
                 <div className="mt-4 flex flex-wrap gap-2 pt-2 border-t border-slate-100">
@@ -314,7 +333,7 @@ export function Dashboard() {
                       to="/companies"
                       className="inline-flex items-center gap-1 text-xs font-semibold text-amber-700 hover:text-amber-900"
                     >
-                      {isOwner ? "Manage Companies & CEOs →" : "View Company Details →"}
+                      {isOwner ? "Manage Companies & Leadership →" : "View Company Details →"}
                     </Link>
                   )}
                 </div>
@@ -417,7 +436,72 @@ export function Dashboard() {
   );
 }
 
-/** Project work whose review turn is mine: the project head's approvals, and the CEO's / Owner's final reviews. */
+type ActivityItem = {
+  id: number;
+  action: string;
+  actor: string;
+  task_id: number | null;
+  task_no: string | null;
+  task_title: string | null;
+  project_id: number | null;
+  project_name: string | null;
+  summary: string;
+  at: string;
+};
+
+function RecentLeadershipActivity({ tz }: { tz?: string }) {
+  const q = useQuery({
+    queryKey: ["dashboard", "recent-activity"],
+    queryFn: () => api<ActivityItem[]>("/reports/recent-activity", { params: { limit: 20 } }),
+    refetchInterval: 6000,
+  });
+  const items = q.data ?? [];
+  return (
+    <Card className="p-4">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-sm font-semibold text-brand-ink">Live Internal Activity &amp; Assignments</h2>
+          <p className="text-xs text-slate-500">Real-time visibility of tasks, Head/Sub-Head assignments, transfers, blockers, and completions.</p>
+        </div>
+        <Link to="/tasks" className="text-xs font-medium text-indigo-600 hover:underline">View all tasks →</Link>
+      </div>
+      {items.length === 0 ? (
+        <p className="text-xs text-slate-500">No internal task or project activity recorded yet.</p>
+      ) : (
+        <ul className="divide-y divide-slate-100 text-xs sm:text-sm max-h-80 overflow-y-auto">
+          {items.map((item) => (
+            <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+              <div className="min-w-0 flex-1">
+                <span className="font-medium text-slate-900">{item.actor}</span>{" "}
+                <span className="text-slate-600">{item.summary}</span>
+                {item.task_id ? (
+                  <>
+                    {" · "}
+                    <Link to={`/tasks/${item.task_id}`} className="font-medium text-indigo-600 hover:underline">
+                      {item.task_no ? `${item.task_no}: ` : ""}{item.task_title || "Open task"}
+                    </Link>
+                  </>
+                ) : item.project_id ? (
+                  <>
+                    {" · "}
+                    <Link to={`/projects/${item.project_id}`} className="font-medium text-indigo-600 hover:underline">
+                      {item.project_name || "Open project"}
+                    </Link>
+                  </>
+                ) : item.task_no || item.task_title ? (
+                  <span className="text-slate-500"> · {item.task_no} {item.task_title}</span>
+                ) : null}
+              </div>
+              <span className="shrink-0 text-[11px] text-slate-400">{fmtDay(item.at, tz)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
+/** Project work whose review turn is mine: the project head's approvals, and the CEO's / Founder's final reviews. */
 function ReviewWaiting() {
   const { me } = useAuth();
   const nav = useNavigate();
@@ -432,8 +516,8 @@ function ReviewWaiting() {
           <li key={t.id} onClick={() => nav(`/tasks/${t.id}`)} className="flex cursor-pointer flex-wrap items-center gap-3 py-2 hover:bg-violet-50">
             <span className="min-w-0 flex-1 truncate font-medium">{t.title} <span className="text-xs font-normal text-slate-400">{t.task_no}</span></span>
             <span className="text-xs text-slate-500">by {t.assignee.full_name}</span>
-            <Badge tone="purple">{t.review_stage === "qa" ? "Your testing" : t.review_stage === "head" ? "Your approval" : "CEO / Owner review"}</Badge>
-            <span className="whitespace-nowrap text-xs text-slate-500">{fmtDay(t.due_at, tz)}</span>
+            <Badge tone="purple">{t.review_stage === "qa" ? "Your testing" : t.review_stage === "head" ? "Your approval" : "CEO / Founder review"}</Badge>
+            <span className="whitespace-nowrap text-xs text-slate-500">{fmtDay(t.due_at, tz, "Awaiting Head")}</span>
           </li>
         ))}
       </ul>
@@ -448,6 +532,7 @@ function Attention() {
   const delays = useQuery({ queryKey: ["delays", "queue"], queryFn: () => api<DelayQueue>("/delays/queue"), enabled: can("delay.review") });
   const blockers = useQuery({ queryKey: ["blockers", ""], queryFn: () => api<{ total: number }>("/blockers"), enabled: can("blocker.manage") });
   const exts = useQuery({ queryKey: ["extension-requests"], queryFn: () => api<unknown[]>("/extension-requests"), enabled: can("task.deadline.edit") });
+  const teamHours = useQuery({ queryKey: ["time", "daily-summary", "dash"], queryFn: () => api<DailySummaryResponse>("/time/daily-summary"), enabled: can("time.view") });
   const accent = { red: "bg-red-500", purple: "bg-violet-500", orange: "bg-orange-500" } as const;
   const item = (to: string, n: number | undefined, label: string, tone: "red" | "purple" | "orange") => (
     <Link to={to} className="group relative flex items-center justify-between gap-3 overflow-hidden rounded-xl border border-hairline bg-white p-4 pl-5 transition-[transform,box-shadow,border-color] duration-200 hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-pop">
@@ -467,6 +552,18 @@ function Attention() {
         {can("delay.review") && item("/delays", delays.data?.awaiting.length, "Explanations to decide on", "orange")}
         {can("task.deadline.edit") && item("/delays", exts.data?.length, "Extension requests", "purple")}
       </div>
+      {teamHours.data && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-100 bg-indigo-50/50 px-3.5 py-2 text-xs text-slate-700">
+          <span>
+            <b>Team hours today:</b> {fmtDuration(teamHours.data.summary.total_today_seconds)} across{" "}
+            <b>{teamHours.data.summary.employees_logged_today}</b> active employee(s) · 7-day avg/day:{" "}
+            <b>{fmtDuration(teamHours.data.summary.avg_daily_seconds)}</b>
+          </span>
+          <Link to="/time" className="font-semibold text-indigo-700 hover:underline">
+            View daily hours breakdown →
+          </Link>
+        </div>
+      )}
       <p className="mt-3 text-xs text-slate-500">See who is carrying what in <Link to="/workload" className="text-indigo-600 hover:underline">Team workload</Link>.</p>
     </Card>
   );
@@ -476,30 +573,63 @@ function Attention() {
 function MyWork() {
   const { me } = useAuth();
   const e = me?.employee;
+  const [missOpen, setMissOpen] = useState(false);
   const count = (key: string, params: Record<string, string>) =>
     useQuery({ queryKey: ["tasks", "count", key], queryFn: () => api<TaskPage>("/tasks", { params: { mine: "true", page_size: 1, ...params } }) });
   const all = count("all", {});
   const done = count("done", { status: "completed" });
   const open = count("open", { open: "true" });
   const projects = useQuery({ queryKey: ["projects"], queryFn: () => api<unknown[]>("/projects") });
+  const misses = useQuery({ queryKey: ["me", "deadline-misses"], queryFn: () => api<EmployeeMissHistory>("/me/deadline-misses"), enabled: Boolean(e) });
+  const myTime = useQuery({ queryKey: ["time", "daily-summary", "me", e?.id], queryFn: () => api<DailySummaryResponse>("/time/daily-summary", { params: { employee_id: e?.id } }), enabled: Boolean(e) });
   if (!e) return null;
-  const stat = (label: string, value: number | undefined) => (
+  const stat = (label: string, value: number | string | undefined) => (
     <div className="rounded-lg bg-slate-50 px-3 py-2 text-center"><div className="text-xl font-semibold text-brand-ink">{value ?? "–"}</div><div className="text-xs text-slate-500">{label}</div></div>
   );
+  const myRow = myTime.data?.employees?.[0];
+  const missedCount = misses.data?.total_misses ?? 0;
   return (
     <Card className="p-5">
       <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="text-sm font-semibold">My work</h2>
-        <span className="text-xs text-slate-500">ID {e.employee_code}{e.department ? ` · ${e.department}` : ""}</span>
+        <div className="flex flex-wrap items-center gap-3">
+          <Link to="/time" className="text-xs font-medium text-indigo-600 hover:underline">
+            Daily Hours &amp; Manual Entry →
+          </Link>
+          <button
+            type="button"
+            onClick={() => setMissOpen(true)}
+            className="text-xs font-medium text-indigo-600 hover:underline"
+          >
+            View Missed Deadlines History →
+          </button>
+          <span className="text-xs text-slate-500">ID {e.employee_code}{e.department ? ` · ${e.department}` : ""}</span>
+        </div>
       </div>
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-6">
         {stat("Tasks assigned", all.data?.total)}{stat("Not completed", open.data?.total)}{stat("Completed", done.data?.total)}{stat("Projects", projects.data?.length)}
+        <Link to="/time" className="rounded-lg bg-indigo-50/70 px-3 py-2 text-center hover:bg-indigo-100/70 transition-colors" title="Click to start timer or log manual hours today">
+          <div className="text-xl font-semibold text-indigo-700">{myRow ? fmtDuration(myRow.today_seconds) : "–"}</div>
+          <div className="text-xs text-slate-600">Hours today{myRow && myRow.days_worked > 0 ? ` · avg ${fmtDuration(myRow.avg_daily_seconds)}` : ""}</div>
+        </Link>
+        <button
+          type="button"
+          onClick={() => setMissOpen(true)}
+          className={`rounded-lg px-3 py-2 text-center transition-colors ${
+            missedCount > 0 ? "bg-red-50 hover:bg-red-100" : "bg-slate-50 hover:bg-slate-100"
+          }`}
+          title="Click to see reasons added and new deadline dates granted"
+        >
+          <div className={`text-xl font-semibold ${missedCount > 0 ? "text-red-600" : "text-brand-ink"}`}>{misses.data ? missedCount : "–"}</div>
+          <div className="text-xs text-slate-500">Deadlines missed</div>
+        </button>
       </div>
       <dl className="mt-3 grid gap-x-6 gap-y-1 text-sm sm:grid-cols-3">
-        <div><dt className="text-xs text-slate-500">My head</dt><dd className="font-medium">{e.head?.full_name ?? "No head (CEO / Owner review)"}</dd></div>
+        <div><dt className="text-xs text-slate-500">My head</dt><dd className="font-medium">{e.head?.full_name ?? "No head (CEO / Founder review)"}</dd></div>
         <div><dt className="text-xs text-slate-500">Reports to</dt><dd className="font-medium">{e.reports_to?.full_name ?? "–"}</dd></div>
         <div><dt className="text-xs text-slate-500">QA tester</dt><dd className="font-medium">{e.qa?.full_name ?? "None"}</dd></div>
       </dl>
+      {missOpen && <DeadlineMissModal employeeId="me" onClose={() => setMissOpen(false)} />}
     </Card>
   );
 }
@@ -516,7 +646,7 @@ function MyDay() {
   const needExplanation = items.filter((t) => t.explanation_required);
   const next = items.slice(0, 5);
   const fresh = items.filter((t) => t.status === "assigned" || t.status === "reopened");
-  const soon = items.filter((t) => !t.is_overdue && new Date(t.due_at).getTime() - Date.now() < 7 * 86_400_000);
+  const soon = items.filter((t) => Boolean(t.due_at) && !t.is_overdue && new Date(t.due_at!).getTime() - Date.now() < 7 * 86_400_000);
   const w = load.data;
 
   return (
@@ -543,7 +673,7 @@ function MyDay() {
             {fresh.map((t) => (
               <li key={t.id} className="flex flex-wrap items-center gap-3 py-2">
                 <Link to={`/tasks/${t.id}`} className="font-medium hover:underline">{t.title}</Link>
-                <span className="text-xs text-slate-500">from {t.assigned_by.full_name} · due {fmtDay(t.due_at, tz)}</span>
+                <span className="text-xs text-slate-500">from {t.assigned_by.full_name} · {t.due_at ? `due ${fmtDay(t.due_at, tz)}` : "awaiting Head deadline"}</span>
                 <PriorityChip priority={t.priority} />
                 <span className="ml-auto flex gap-2">
                   {t.status === "assigned" && <Button className="py-1" onClick={() => startWork.mutate(t.id)}>Start work</Button>}
@@ -564,7 +694,7 @@ function MyDay() {
               <li key={t.id} onClick={() => nav(`/tasks/${t.id}`)} className="flex cursor-pointer flex-wrap items-center gap-3 py-2 hover:bg-slate-50">
                 <span className="min-w-0 flex-1 truncate font-medium">{t.title} <span className="text-xs font-normal text-slate-400">{t.task_no}</span></span>
                 <PriorityChip priority={t.priority} /><StatusBadge status={t.status} />{t.is_overdue && <OverdueBadge />}
-                <span className="whitespace-nowrap text-xs text-slate-500">{fmtDay(t.due_at, tz)}</span>
+                <span className="whitespace-nowrap text-xs text-slate-500">{fmtDay(t.due_at, tz, "Awaiting Head")}</span>
               </li>
             ))}
           </ul>

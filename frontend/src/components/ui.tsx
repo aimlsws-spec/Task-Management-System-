@@ -1,6 +1,7 @@
 import { cva, type VariantProps } from "class-variance-authority";
 import { useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes } from "react";
-import { Eye, EyeOff } from "lucide-react";
+import { AlertCircle, Eye, EyeOff } from "lucide-react";
+import { ApiError } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 const button = cva(
@@ -84,12 +85,12 @@ export function Card({ className, children }: { className?: string; children: Re
 
 export function PageHeader({ title, subtitle, actions }: { title: string; subtitle?: string; actions?: ReactNode }) {
   return (
-    <div className="page-enter mb-7 flex flex-wrap items-end justify-between gap-3">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-brand-ink">{title}</h1>
+    <div className="page-enter mb-5 flex flex-wrap items-end justify-between gap-3 sm:mb-7">
+      <div className="min-w-0 flex-1 basis-60">
+        <h1 className="break-words text-xl font-semibold tracking-tight text-brand-ink sm:text-2xl">{title}</h1>
         {subtitle && <p className="mt-1 max-w-prose text-sm text-slate-500">{subtitle}</p>}
       </div>
-      {actions}
+      {actions && <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:justify-end">{actions}</div>}
     </div>
   );
 }
@@ -110,10 +111,34 @@ export function Badge({ tone: t = "grey", children }: { tone?: keyof typeof tone
 
 export function ErrorNote({ error }: { error: unknown }) {
   if (!error) return null;
+  const msg = error instanceof Error ? error.message : typeof error === "string" ? error : "Something went wrong. Please try again.";
+  const fieldErrors =
+    error instanceof ApiError && Array.isArray(error.details?.errors)
+      ? (error.details.errors as { field?: string; loc?: unknown[]; msg?: string }[])
+      : [];
+
   return (
-    <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">
-      {error instanceof Error ? error.message : "Something went wrong"}
-    </p>
+    <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-800">
+      <div className="flex items-start gap-2">
+        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+        <div className="min-w-0 flex-1">
+          <p className="font-medium leading-snug">{msg}</p>
+          {fieldErrors.length > 1 && (
+            <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-xs text-red-700">
+              {fieldErrors.map((fe, idx) => {
+                const label = fe.field || (Array.isArray(fe.loc) ? fe.loc.filter((x) => x !== "body").join(" ") : "");
+                return (
+                  <li key={idx}>
+                    {label && label !== "Input" ? <b>{label}: </b> : null}
+                    {fe.msg}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </div>
+    </div>
   );
 }
 

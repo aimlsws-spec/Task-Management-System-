@@ -86,7 +86,7 @@ class Principal:
                 if dept_ids:
                     ids |= set(self.db.scalars(select(Employee.id).where(Employee.department_id.in_(dept_ids))))
             elif scope == "department":
-                from app.modules.org.models import Department
+                from app.modules.org.models import Department, DepartmentHead
                 from sqlalchemy import or_
 
                 dept_ids = list(
@@ -96,6 +96,7 @@ class Principal:
                                 Department.head_employee_id == me.id,
                                 Department.sub_head_employee_id == me.id,
                                 Department.id == me.department_id,
+                                Department.id.in_(select(DepartmentHead.department_id).where(DepartmentHead.employee_id == me.id)),
                             )
                         )
                     )
@@ -106,10 +107,33 @@ class Principal:
         return ids
 
     def company_ids(self) -> set[int] | None:
-        """None = all companies (Owner, Admin). Set of IDs = authorized companies (CEO, or employee's company)."""
-        if "owner" in self.roles or "admin" in self.roles:
+        """None = all companies (single-tenant bootstrap admin/owner).
+        Set of IDs = authorized companies (Founder's companies, CEO, or employee's company)."""
+        from app.modules.org.models import Company, CompanyCEO, EmployeeCompany
+
+        if "admin" in self.roles:
             return None
-        from app.modules.org.models import CompanyCEO, EmployeeCompany
+
+        if "owner" in self.roles:
+            has_other_founders = (
+                self.db.scalar(
+                    select(Company.id).where(Company.founder_id.is_not(None), Company.founder_id != self.user.id).limit(1)
+                )
+                is not None
+            )
+            if has_other_founders:
+                owns_any = (
+                    self.db.scalar(select(Company.id).where(Company.founder_id == self.user.id).limit(1)) is not None
+                )
+                if owns_any:
+                    return set(self.db.scalars(select(Company.id).where(Company.founder_id == self.user.id)))
+                return set(
+                    self.db.scalars(
+                        select(Company.id).where((Company.founder_id == self.user.id) | (Company.founder_id.is_(None)))
+                    )
+                )
+            return None
+
         cids = set()
         if "ceo" in self.roles:
             cids |= set(self.db.scalars(select(CompanyCEO.company_id).where(CompanyCEO.user_id == self.user.id)))

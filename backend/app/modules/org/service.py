@@ -32,20 +32,35 @@ DEFAULT_MANAGER_ROLE = "manager"  # seed role code that receives people whose de
 
 
 def default_manager_id(db: Session, dept: Department, exclude_employee_id: int | None = None) -> int | None:
-    """Who a person in `dept` reports to: the department head, else the company Manager (Support/Sales/Accounts)."""
+    """Who a person in `dept` reports to: the department head, else COO/CEO/Manager of that company."""
     head = dept.head_employee_id
     if head and head != exclude_employee_id:
         h = db.get(Employee, head)
         if h is not None and h.status != "inactive":
             return head
-    return db.scalar(
-        select(Employee.id)
-        .join(UserRole, UserRole.user_id == Employee.user_id)
-        .join(Role, Role.id == UserRole.role_id)
-        .where(Role.code == DEFAULT_MANAGER_ROLE, Employee.status != "inactive", Employee.id != (exclude_employee_id or 0))
-        .order_by(Employee.id)
-        .limit(1)
-    )
+
+    cid = getattr(dept, "company_id", None)
+    from app.modules.org.models import EmployeeCompany
+    # In order of reporting line: Manager/COO -> CEO -> Owner/Founder
+    for role_code in ("manager", "ceo", "owner"):
+        q = (
+            select(Employee.id)
+            .join(UserRole, UserRole.user_id == Employee.user_id)
+            .join(Role, Role.id == UserRole.role_id)
+            .where(
+                Role.code == role_code,
+                Employee.status != "inactive",
+                Employee.id != (exclude_employee_id or 0),
+            )
+        )
+        if cid:
+            emp_ids_in_co = select(EmployeeCompany.employee_id).where(EmployeeCompany.company_id == cid)
+            q = q.where((Employee.company_id == cid) | (Employee.id.in_(emp_ids_in_co)))
+        manager_id = db.scalar(q.order_by(Employee.id).limit(1))
+        if manager_id:
+            return manager_id
+
+    return None
 
 
 # ---------- departments ----------
@@ -182,11 +197,53 @@ def current_manager_id(db: Session, employee_id: int) -> int | None:
     )
 
 
+def _is_top_leadership_emp(db: Session, emp: Employee | None) -> bool:
+    """True when the employee holds Founder (owner) or CEO role — top-level leadership with no head above them."""
+    if emp is None or not emp.user_id:
+        return False
+    return bool(set(role_codes(db, emp.user_id)) & {"owner", "ceo"})
+
+
+def mediator_ids_between(db: Session, assigner_emp: Employee | None, target: Employee) -> list[int]:
+    """Return active reporting-chain employee IDs sitting between `target` and `assigner_emp`
+    (or top-level leadership when `assigner_emp` is None or holds Founder/CEO).
+    Stops cleanly at `assigner_emp`, top-level leadership (`owner`/`ceo`), inactive/missing nodes, or cycles."""
+    assigner_is_leadership = assigner_emp is None or _is_top_leadership_emp(db, assigner_emp)
+    mediators: list[int] = []
+    seen = {target.id}
+    cur_id = target.id
+    reached_assigner = False
+    for _ in range(20):
+        mgr_id = current_manager_id(db, cur_id)
+        if mgr_id is None or mgr_id in seen:
+            break
+        if assigner_emp is not None and mgr_id == assigner_emp.id:
+            reached_assigner = True
+            break
+        mgr = db.get(Employee, mgr_id)
+        if mgr is None or mgr.status == "inactive":
+            break
+        if _is_top_leadership_emp(db, mgr):
+            break
+        mediators.append(mgr_id)
+        seen.add(mgr_id)
+        cur_id = mgr_id
+    if not assigner_is_leadership and not reached_assigner:
+        # Assigner does not sit above `target` in the chain (e.g. peer Head/SubHead/CEO assignment).
+        return []
+    return mediators
+
+
+def employee_has_head(db: Session, e: Employee, assigner_emp: Employee | None = None) -> bool:
+    """True when at least one intermediate mediator sits between `assigner_emp` (or leadership) and `e`."""
+    return bool(mediator_ids_between(db, assigner_emp, e))
+
+
 def role_codes(db: Session, user_id: int) -> list[str]:
     return sorted(db.scalars(select(Role.code).join(UserRole, UserRole.role_id == Role.id).where(UserRole.user_id == user_id)))
 
 
-def employee_dict(db: Session, e: Employee) -> dict:
+def employee_dict(db: Session, e: Employee, assigner_emp: Employee | None = None) -> dict:
     u = db.get(User, e.user_id)
     cids = employee_company_ids(db, e)
     comp = db.get(Company, e.company_id) if getattr(e, "company_id", None) else None
@@ -202,6 +259,8 @@ def employee_dict(db: Session, e: Employee) -> dict:
         "status": e.status, "is_active": u.is_active if u else False, "daily_capacity_hours": float(e.daily_capacity_hours),
         "can_receive_tasks": e.can_receive_tasks, "roles": role_codes(db, e.user_id) if u else [],
         "reports_to_id": current_manager_id(db, e.id),
+        "has_head": employee_has_head(db, e, assigner_emp=assigner_emp),
+        "missed_deadline_count": getattr(e, "missed_deadline_count", 0) or 0,
         "created_at": e.created_at.isoformat() + "Z" if getattr(e, "created_at", None) else None,
     }
 
@@ -215,7 +274,7 @@ def _assign_roles(db: Session, p: Principal, user: User, codes: list[str]) -> No
     if len(roles) != len(set(codes)):
         raise AppError("UNKNOWN_ROLE", "One or more roles do not exist", 422)
     for r in roles:
-        if r.rank >= p.rank and "admin" not in p.roles and "owner" not in p.roles:
+        if r.rank > p.rank or (r.rank >= p.rank and "admin" not in p.roles and "owner" not in p.roles):
             raise Forbidden("You cannot grant a role at or above your own rank")
     db.query(UserRole).filter(UserRole.user_id == user.id).delete()
     for r in roles:
@@ -258,12 +317,32 @@ def create_employee(db: Session, p: Principal, data: dict, request: Request) -> 
 
 def guard_rank(db: Session, p: Principal, emp: Employee) -> None:
     """Nobody may modify, deactivate or re-point someone who outranks them (e.g. CEO -> Owner)."""
-    if user_max_rank(db, emp.user_id) > p.rank:
+    if getattr(p, "employee", None) is not None and emp.id == p.employee.id:
+        return
+    target_rank = user_max_rank(db, emp.user_id)
+    p_roles = getattr(p, "roles", [])
+    p_rank = getattr(p, "rank", 120)
+    if "admin" not in p_roles and "owner" not in p_roles:
+        if p_rank == 70:  # Manager / COO level: can only manage employees strictly below them
+            if target_rank >= p_rank:
+                raise Forbidden("You can only manage employees below your rank")
+        elif target_rank > p_rank:
+            raise Forbidden("You cannot manage a user who outranks you")
+    elif target_rank > p_rank:
         raise Forbidden("You cannot manage a user who outranks you")
+
+
+def _guard_founder_admin_protected(db: Session, p: Principal, emp: Employee) -> None:
+    """Protect Admin and Founder accounts from being modified or deactivated via employee management."""
+    if getattr(p, "employee", None) is not None and emp.id == p.employee.id:
+        return
+    if set(role_codes(db, emp.user_id)) & {"owner", "admin"}:
+        raise Forbidden("Admin and Founder accounts are protected from modification or deactivation")
 
 
 def update_employee(db: Session, p: Principal, emp: Employee, data: dict, request: Request) -> None:
     guard_rank(db, p, emp)
+    _guard_founder_admin_protected(db, p, emp)
     p_cids = p.company_ids()
     if p_cids is not None:
         emp_cids = employee_company_ids(db, emp)
@@ -305,6 +384,7 @@ def deactivate_employee(db: Session, p: Principal, emp: Employee, request: Reque
             raise Forbidden("You cannot manage employees outside your authorized companies")
     if p.employee is not None and p.employee.id == emp.id:
         raise AppError("CANNOT_DEACTIVATE_SELF", "You cannot deactivate yourself", 409)
+    _guard_founder_admin_protected(db, p, emp)
     user = db.get(User, emp.user_id)
     user.is_active = False
     emp.status, emp.left_on = "inactive", date.today()
@@ -324,6 +404,7 @@ def deactivate_employee(db: Session, p: Principal, emp: Employee, request: Reque
 
 def reactivate_employee(db: Session, p: Principal, emp: Employee, request: Request) -> None:
     guard_rank(db, p, emp)
+    _guard_founder_admin_protected(db, p, emp)
     p_cids = p.company_ids()
     if p_cids is not None:
         emp_cids = employee_company_ids(db, emp)

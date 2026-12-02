@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Badge, Button, Card, ErrorNote, Field, Input, Select } from "@/components/ui";
-import { fmtDateTime, fmtDuration, type Workload } from "@/components/task-ui";
+import { fmtDateTime, fmtDuration } from "@/components/task-ui";
 import { api } from "@/lib/api";
 
 export type BlockerEvent = { event: string; by: string | null; from: string | null; to: string | null; note: string | null; at: string };
@@ -59,7 +59,11 @@ export function BlockerCard({ b, tz, onChanged, showTask }: { b: Blocker; tz?: s
   const [note, setNote] = useState("");
   const [owner, setOwner] = useState("");
   const [open, setOpen] = useState(false);
-  const people = useQuery({ queryKey: ["workload"], queryFn: () => api<Workload[]>("/workload"), enabled: mode === "assign" });
+  const people = useQuery({
+    queryKey: ["employees", "blocker-assign"],
+    queryFn: () => api<{ items: { id: number; full_name: string; job_title: string | null; roles: string[]; is_active: boolean }[] }>("/employees", { params: { status: "active", page_size: 200 } }),
+    enabled: mode === "assign",
+  });
   const run = useMutation({
     mutationFn: (v: { action: string; body?: unknown }) => api(`/blockers/${b.id}/${v.action}`, { method: "POST", body: v.body ?? {} }),
     onSuccess: () => { setMode(null); setNote(""); onChanged(); },
@@ -85,23 +89,23 @@ export function BlockerCard({ b, tz, onChanged, showTask }: { b: Blocker; tz?: s
         {has("acknowledge") && <Button variant="outline" className="py-1" onClick={() => go("acknowledge")}>Acknowledge</Button>}
         {has("start") && <Button variant="outline" className="py-1" onClick={() => go("start")}>Start working on it</Button>}
         {has("assign") && <Button variant="outline" className="py-1" onClick={() => setMode("assign")}>Assign to someone</Button>}
-        {has("resolve") && <Button className="py-1" onClick={() => setMode("resolve")}>Resolve</Button>}
+        {has("resolve") && <Button className="py-1" onClick={() => setMode("resolve")}>Mark Solved / Resolve</Button>}
         {has("reply") && <Button variant="outline" className="py-1" onClick={() => setMode("reply")}>Reply</Button>}
-        {has("escalate") && <Button variant="danger" className="py-1" onClick={() => setMode("escalate")}>Escalate to CEO / Owner</Button>}
+        {has("escalate") && <Button variant="danger" className="py-1" onClick={() => setMode("escalate")}>Escalate to CEO / Founder</Button>}
         {has("reopen") && <Button variant="outline" className="py-1" onClick={() => setMode("reopen")}>Still a problem: reopen</Button>}
         {has("close") && <Button variant="outline" className="py-1" onClick={() => go("close")}>{b.status === "resolved" ? "Confirm solved" : "Withdraw / close"}</Button>}
         {b.events && <Button variant="ghost" className="py-1" onClick={() => setOpen(!open)}>{open ? "Hide history" : `History (${b.events.length})`}</Button>}
       </div>
       {mode === "assign" && (
         <form className="mt-2 grid gap-2 sm:grid-cols-[1fr_1fr_auto]" onSubmit={(e) => { e.preventDefault(); go("assign", { owner_employee_id: Number(owner), note: note || null }); }}>
-          <Select required value={owner} onChange={(e) => setOwner(e.target.value)}><option value="">Who should solve it?</option>{people.data?.map((p) => <option key={p.employee_id} value={p.employee_id}>{p.full_name}</option>)}</Select>
+          <Select required value={owner} onChange={(e) => setOwner(e.target.value)}><option value="">Who should solve it?</option>{(people.data?.items ?? []).filter((e) => e.is_active && !e.roles?.includes("admin")).map((p) => <option key={p.id} value={p.id}>{p.full_name}{p.job_title ? ` (${p.job_title})` : ""}</option>)}</Select>
           <Input placeholder="Note (optional)" value={note} onChange={(e) => setNote(e.target.value)} />
           <div className="flex gap-2"><Button type="submit" className="py-1">Assign</Button><Button type="button" variant="outline" className="py-1" onClick={() => setMode(null)}>Cancel</Button></div>
         </form>
       )}
       {needsNote && (
         <form className="mt-2 grid gap-2 sm:grid-cols-[1fr_auto]" onSubmit={(e) => { e.preventDefault(); go(mode!, { note }); }}>
-          <Input required minLength={2} autoFocus placeholder={mode === "resolve" ? "How was it solved?" : mode === "reopen" ? "Why is it still a problem?" : mode === "escalate" ? "Why does this need CEO / Owner attention?" : "Write a reply"} value={note} onChange={(e) => setNote(e.target.value)} />
+          <Input required minLength={2} autoFocus placeholder={mode === "resolve" ? "How was it solved?" : mode === "reopen" ? "Why is it still a problem?" : mode === "escalate" ? "Why does this need CEO / Founder attention?" : "Write a reply"} value={note} onChange={(e) => setNote(e.target.value)} />
           <div className="flex gap-2"><Button type="submit" className="py-1">{mode === "escalate" ? "Escalate now" : "Send"}</Button><Button type="button" variant="outline" className="py-1" onClick={() => setMode(null)}>Cancel</Button></div>
         </form>
       )}

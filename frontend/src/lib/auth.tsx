@@ -10,6 +10,7 @@ export type Me = {
   roles: string[];
   rank: number;
   permissions: Record<string, "self" | "team" | "department" | "organization">;
+  reminder_types?: ("account" | "hr" | "sales" | "digital_marketing")[];
 };
 
 /** Step 1 of an OTP sign-in: the password was right and a 6-digit code was emailed (ADR 008). */

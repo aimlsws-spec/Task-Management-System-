@@ -1,4 +1,5 @@
 import logging
+import math
 from datetime import timedelta
 
 from fastapi import Request
@@ -21,7 +22,6 @@ from app.modules.audit import service as audit
 from app.modules.auth.models import PasswordResetToken, RefreshToken, User
 
 log = logging.getLogger("tms.auth")
-INVALID = "Invalid email or password"
 
 
 def _issue_refresh(db: Session, user: User, family_id: str, request: Request | None) -> str:
@@ -40,22 +40,64 @@ def _issue_refresh(db: Session, user: User, family_id: str, request: Request | N
 
 
 def check_credentials(db: Session, email: str, password: str, request: Request | None = None) -> User:
-    """Password check with lockout counting. Raises the same generic error for every failure (no account enumeration)."""
+    """Validate email & password with lockout counting and clear, user-friendly failure messages."""
     s, now = get_settings(), clock.utcnow()
-    user = db.scalar(select(User).where(User.email == email.strip().lower()))
+    clean_email = email.strip().lower()
+    user = db.scalar(select(User).where(User.email == clean_email))
     locked = bool(user and user.locked_until and user.locked_until > now)
     ok = verify_password(password, user.password_hash if user else None)
-    if user is None or locked or not ok or not user.is_active:
-        if user is not None and not locked and user.is_active:
-            user.failed_logins += 1
-            if user.failed_logins >= s.max_failed_logins:
-                user.locked_until = now + timedelta(minutes=s.lockout_minutes)
-                user.failed_logins = 0
-                audit.log(db, user.id, "AUTH_LOCKOUT", "user", user.id, request=request)
-        db.commit()  # persist counters even though we raise
-        audit.log(db, user.id if user else None, "AUTH_LOGIN_FAILED", "user", user.id if user else "unknown", request=request)
+
+    if user is None:
+        audit.log(db, None, "AUTH_LOGIN_FAILED", "user", clean_email or "unknown", request=request)
         db.commit()
-        raise Unauthorized(INVALID)
+        raise AppError(
+            "USER_NOT_FOUND",
+            "User not available: no account found with this email address. Please sign up first or check your email spelling.",
+            401,
+        )
+
+    if not user.is_active:
+        audit.log(db, user.id, "AUTH_LOGIN_FAILED", "user", user.id, request=request)
+        db.commit()
+        raise AppError(
+            "ACCOUNT_INACTIVE",
+            "Your account has been deactivated. Please contact your Founder, CEO, or Administrator.",
+            401,
+        )
+
+    if locked:
+        mins_left = max(1, math.ceil((user.locked_until - now).total_seconds() / 60))
+        audit.log(db, user.id, "AUTH_LOGIN_FAILED", "user", user.id, request=request)
+        db.commit()
+        raise AppError(
+            "ACCOUNT_LOCKED",
+            f"Too many failed sign-in attempts. Your account is temporarily locked for {mins_left} more minute(s) — please wait or use Forgot Password.",
+            401,
+        )
+
+    if not ok:
+        user.failed_logins += 1
+        just_locked = False
+        if user.failed_logins >= s.max_failed_logins:
+            user.locked_until = now + timedelta(minutes=s.lockout_minutes)
+            user.failed_logins = 0
+            just_locked = True
+            audit.log(db, user.id, "AUTH_LOCKOUT", "user", user.id, request=request)
+        audit.log(db, user.id, "AUTH_LOGIN_FAILED", "user", user.id, request=request)
+        db.commit()
+        if just_locked:
+            raise AppError(
+                "ACCOUNT_LOCKED",
+                f"Incorrect password. Too many failed attempts — your account is now locked for {s.lockout_minutes} minute(s). Use Forgot Password or wait before trying again.",
+                401,
+            )
+        remaining = max(1, s.max_failed_logins - user.failed_logins)
+        raise AppError(
+            "INCORRECT_PASSWORD",
+            f"Incorrect password. Please check your password and try again ({remaining} attempt(s) remaining before temporary lock).",
+            401,
+        )
+
     return user
 
 
@@ -163,3 +205,14 @@ def reset_password(db: Session, raw_token: str, new: str, request: Request | Non
     row.used_at = clock.utcnow()
     revoke_all_sessions(db, user)
     audit.log(db, user.id, "AUTH_PASSWORD_RESET", "user", user.id, request=request)
+
+
+def update_email(db: Session, user: User, new_email: str, request: Request | None = None) -> None:
+    clean = new_email.strip().lower()
+    if db.scalar(select(User.id).where(User.email == clean)):
+        raise AppError("EMAIL_EXISTS", "An account with this email already exists", 409)
+    old_email = user.email
+    user.email = clean
+    revoke_all_sessions(db, user)
+    audit.log(db, user.id, "AUTH_EMAIL_CHANGED", "user", user.id,
+              before={"email": old_email}, after={"email": clean}, request=request)

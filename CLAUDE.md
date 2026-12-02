@@ -1,6 +1,6 @@
 # Task Management System — working agreement for Claude
 
-Source of truth: `docs/` (requirements, architecture, DB, API, roadmap). Task-level plan: `docs/11-project-plan.md`. Reference requirement IDs (FR-xxx / NFR-xxx) in commits and PRs. Deviations need an ADR in `docs/adr/`.
+Source of truth: `docs/` (requirements, architecture, DB, API, roadmap). Core executive flow: `docs/14-revised-executive-flow-and-plan.md` & `docs/adr/009-founder-ceo-coo-hierarchy-and-deadline-flow.md`. Task-level plan: `docs/11-project-plan.md`. Reference requirement IDs (FR-xxx / NFR-xxx) in commits and PRs. Deviations need an ADR in `docs/adr/`.
 
 ## Stack
 Backend `backend/`: Python 3.12 (venv at `backend/.venv`, created with `uv`), FastAPI, SQLAlchemy 2.0 (sync), Pydantic v2, Alembic, **MySQL 8 is the ONLY supported database** (project decision, enforced in `core/db.make_engine`; no SQLite/Postgres/NoSQL, not even in tests). Tests run against a dedicated MySQL database whose name ends in `_test` (`TMS_TEST_DATABASE_URL`), built via the Alembic migrations. Frontend `frontend/`: React 19 + TS + Vite + Tailwind + shadcn-style components + TanStack Query + React Router. Hosting target (requested by the deployer): cPanel shared hosting, Passenger + cron (ADR 005); nothing else about hosting is in scope.

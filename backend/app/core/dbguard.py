@@ -8,6 +8,7 @@ This runs INSIDE the CORS middleware (see main.py), so both answers are readable
 
 import logging
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import Request
@@ -16,6 +17,7 @@ from sqlalchemy import text
 
 log = logging.getLogger("tms.dbguard")
 _BASE = Path(__file__).resolve().parents[2]  # folder that holds app/ and alembic/
+_STARTED_AT = time.monotonic()
 _state: dict = {"ok": False, "checked": 0.0, "message": ""}
 
 
@@ -94,6 +96,89 @@ def check() -> tuple[bool, str]:
 
 def reset() -> None:
     _state.update(ok=False, checked=0.0, message="")
+
+
+def live_health() -> tuple[int, dict]:
+    """Perform an uncached live database connectivity ping, schema revision check, and runtime status report.
+    Never returns hardcoded 'ok' when the database is unreachable or out of date."""
+    from alembic.script import ScriptDirectory
+
+    from app.core.config import get_settings
+    from app.core.db import SessionLocal
+
+    settings = get_settings()
+    checked_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    uptime_seconds = round(max(0.0, time.monotonic() - _STARTED_AT), 2)
+
+    expected_revision: str | None = None
+    try:
+        expected_revision = ScriptDirectory.from_config(_config()).get_current_head()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not read alembic head: %s", exc)
+
+    t0 = time.perf_counter()
+    db_connected = False
+    db_latency_ms: float | None = None
+    current_revision: str | None = None
+    db_error = ""
+    try:
+        with SessionLocal() as db:
+            db.execute(text("SELECT 1")).scalar()
+            db_latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+            db_connected = True
+            current_revision = _current(db)
+    except Exception as exc:  # noqa: BLE001
+        db_error = f"{type(exc).__name__}: {exc}"[:240]
+
+    if not db_connected:
+        reset()
+        payload = {
+            "status": "error",
+            "database": "error",
+            "db_connected": False,
+            "db_latency_ms": None,
+            "schema": {
+                "current_revision": None,
+                "expected_revision": expected_revision,
+                "up_to_date": False,
+            },
+            "environment": settings.env,
+            "uptime_seconds": uptime_seconds,
+            "checked_at": checked_at,
+            "message": db_error or "Database connection failed",
+        }
+        return 503, payload
+
+    schema_ok, schema_msg = check()
+    if schema_ok and expected_revision is not None and current_revision != expected_revision:
+        reset()
+        schema_ok, schema_msg = check()
+        try:
+            with SessionLocal() as db:
+                current_revision = _current(db)
+        except Exception:  # noqa: BLE001
+            pass
+
+    up_to_date = bool(schema_ok and (expected_revision is None or current_revision == expected_revision))
+    status = "ok" if up_to_date else "degraded"
+    database_state = "ok" if up_to_date else "outdated"
+    payload = {
+        "status": status,
+        "database": database_state,
+        "db_connected": True,
+        "db_latency_ms": db_latency_ms,
+        "schema": {
+            "current_revision": current_revision,
+            "expected_revision": expected_revision,
+            "up_to_date": up_to_date,
+        },
+        "environment": settings.env,
+        "uptime_seconds": uptime_seconds,
+        "checked_at": checked_at,
+    }
+    if not up_to_date:
+        payload["message"] = schema_msg or f"Database revision {current_revision} does not match expected {expected_revision}"
+    return 200, payload
 
 
 async def guard(request: Request, call_next):

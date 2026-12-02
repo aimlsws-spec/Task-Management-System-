@@ -20,11 +20,14 @@ def test_login_success_sets_httponly_cookie(client):
     assert "httponly" in cookie and "samesite=strict" in cookie and "/api/v1/auth" in cookie
 
 
-def test_wrong_password_and_unknown_user_give_same_error(client):
+def test_wrong_password_and_unknown_user_give_clear_messages(client):
     a = client.post("/api/v1/auth/login", json={"email": "abc@demo.example.com", "password": "nope"})
     b = client.post("/api/v1/auth/login", json={"email": "ghost@demo.example.com", "password": "nope"})
     assert a.status_code == b.status_code == 401
-    assert a.json()["message"] == b.json()["message"]
+    assert a.json()["code"] == "INCORRECT_PASSWORD"
+    assert "Incorrect password" in a.json()["message"]
+    assert b.json()["code"] == "USER_NOT_FOUND"
+    assert "User not available" in b.json()["message"]
 
 
 def test_lockout_after_five_failures_even_with_correct_password(client):

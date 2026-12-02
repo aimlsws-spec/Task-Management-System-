@@ -5,7 +5,7 @@ it had before. Every step is an event, so the full history is always available."
 from datetime import datetime
 
 from fastapi import Request
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core import clock
@@ -150,7 +150,13 @@ def assign(db: Session, p: Principal, blocker_id: int, owner_employee_id: int, n
     if b.status not in OPEN_BLOCKER:
         raise Conflict("INVALID_STATE", "This blocker is already resolved")
     target = db.get(Employee, owner_employee_id)
-    if target is None or not p.can_see("employee.view", target.id) or target.status == "inactive" or not db.get(User, target.user_id).is_active:
+    from app.modules.tasks.service import is_peer_head
+    if (
+        target is None
+        or not (p.can_see("employee.view", target.id) or is_peer_head(db, p, target))
+        or target.status == "inactive"
+        or not db.get(User, target.user_id).is_active
+    ):
         raise NotFound("Employee")
     b.owner_user_id = target.user_id
     b.acknowledged_at = b.acknowledged_at or clock.utcnow()
@@ -273,10 +279,14 @@ def blocker_dict(db: Session, b: TaskBlocker, events: bool = False, names: dict[
 
 
 def list_for_task(db: Session, p: Principal, t: Task) -> list[dict]:
-    if not _visible(p, t):
+    can_see_task = _visible(p, t)
+    rows = list(db.scalars(select(TaskBlocker).where(TaskBlocker.task_id == t.id).order_by(TaskBlocker.id.desc())))
+    if not can_see_task:
+        rows = [b for b in rows if _is_owner(p, b)]
+    if not rows:
         return []
     names = _names(db)
-    return [blocker_dict(db, b, True, names) for b in db.scalars(select(TaskBlocker).where(TaskBlocker.task_id == t.id).order_by(TaskBlocker.id.desc()))]
+    return [blocker_dict(db, b, True, names) for b in rows]
 
 
 def actions_for(p: Principal, t: Task, b: TaskBlocker) -> list[str]:
@@ -304,8 +314,11 @@ def actions_for(p: Principal, t: Task, b: TaskBlocker) -> list[str]:
 def queue(db: Session, p: Principal, status: str | None, open_only: bool, page: int, page_size: int) -> dict:
     ids = p.scope_employee_ids("blocker.view")
     stmt = select(TaskBlocker).join(Task, Task.id == TaskBlocker.task_id)
+    cids = p.company_ids()
+    if cids is not None:
+        stmt = stmt.where(Task.company_id.in_(cids))
     if ids is not None:
-        stmt = stmt.where(Task.assignee_id.in_(ids))
+        stmt = stmt.where(or_(Task.assignee_id.in_(ids), TaskBlocker.owner_user_id == p.user.id))
     if status:
         stmt = stmt.where(TaskBlocker.status == status)
     elif open_only:
@@ -314,7 +327,7 @@ def queue(db: Session, p: Principal, status: str | None, open_only: bool, page: 
     is_lead = bool(set(p.roles) & {"owner", "ceo"})
     is_adm = "admin" in p.roles
     if is_lead and not is_adm:
-        stmt = stmt.where(TaskBlocker.escalated_to_leadership.is_(True))
+        stmt = stmt.where(or_(TaskBlocker.escalated_to_leadership.is_(True), TaskBlocker.owner_user_id == p.user.id))
 
     total = db.scalar(select(func.count()).select_from(stmt.subquery()))
     rows = db.scalars(stmt.order_by(TaskBlocker.opened_at.desc()).offset((page - 1) * page_size).limit(page_size)).all()

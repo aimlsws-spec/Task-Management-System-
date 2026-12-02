@@ -58,8 +58,9 @@ def test_the_right_code_signs_in_and_works_only_once(client, mails):
 
 def test_a_wrong_password_sends_no_code(client, mails):
     r = client.post(LOGIN, json={"email": "owner@demo.example.com", "password": "Wrong@12345!"})
-    assert r.status_code == 401 and r.json()["message"] == "Invalid email or password" and mails == []
-    assert client.post(LOGIN, json={"email": "nobody@demo.example.com", "password": PASSWORD}).status_code == 401 and mails == []
+    assert r.status_code == 401 and r.json()["code"] == "INCORRECT_PASSWORD" and "Incorrect password" in r.json()["message"] and mails == []
+    ghost = client.post(LOGIN, json={"email": "nobody@demo.example.com", "password": PASSWORD})
+    assert ghost.status_code == 401 and ghost.json()["code"] == "USER_NOT_FOUND" and "User not available" in ghost.json()["message"] and mails == []
 
 
 def test_five_wrong_codes_kill_the_challenge_even_for_the_right_code(client, mails):

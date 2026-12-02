@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Cookie, Depends, Request, Response
 from pydantic import EmailStr, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core import ratelimit
@@ -42,6 +43,31 @@ class SignupIn(Strict):
     department_id: int | None = None
 
 
+class FounderSignupIn(Strict):
+    full_name: str = Field(min_length=2, max_length=150)
+    email: EmailStr
+    password: str = Field(max_length=200)
+
+
+class UpdateEmailIn(Strict):
+    new_email: EmailStr
+
+
+@router.post("/founder-signup", status_code=201)
+def founder_signup(body: FounderSignupIn, request: Request, db: Session = DB):
+    """Self-registration for a new Founder (owner role). Creates User + Employee with owner role."""
+    from app.modules.org import admin_service
+
+    ratelimit.check(f"founder-signup:{request.client.host if request.client else '?'}", 5)
+    emp = admin_service.founder_signup(db, body.full_name, body.email, body.password, request)
+    if otp.enabled():
+        user = db.get(service.User, emp.user_id)
+        db.commit()
+        return otp.start(db, user, "signup", request)
+    db.commit()
+    return {"message": "Founder account created. Sign in to continue."}
+
+
 @router.post("/signup", status_code=201)
 def signup(body: SignupIn, request: Request, db: Session = DB):
     """Self sign-up for company email domains. With the emailed code on (default) the reply carries the code challenge:
@@ -68,6 +94,36 @@ def signup(body: SignupIn, request: Request, db: Session = DB):
         else "Account created. Sign in to finish setting up your profile."
     )
     return {"message": msg}
+
+
+@router.get("/invite-info")
+def get_invite_info(email: str, db: Session = DB):
+    """Public check if an email has an active pending invitation.
+    Used by signup page to pre-configure company and department."""
+    from app.modules.org import invites
+    from app.modules.org.models import Company, Department
+    from app.modules.rbac.models import Role
+
+    clean = email.strip().lower()
+    inv = invites.find_unclaimed(db, clean)
+    if not inv:
+        return {"invited": False}
+    role = db.get(Role, inv.role_id)
+    cid = getattr(inv, "company_id", None) or 1
+    co = db.get(Company, cid) if cid else None
+    dept_id = getattr(inv, "department_id", None)
+    dept = db.get(Department, dept_id) if dept_id else None
+    return {
+        "invited": True,
+        "email": inv.email,
+        "role_code": role.code if role else "employee",
+        "role_name": role.name if role else "Employee",
+        "company_id": cid,
+        "company_name": co.name if co else None,
+        "department_id": dept_id,
+        "department_name": dept.name if dept else None,
+        "is_executive": role.code in ("owner", "ceo") if role else False,
+    }
 
 
 class RefreshIn(Strict):
@@ -193,6 +249,15 @@ def change_password(body: PasswordChangeIn, request: Request, p: Principal = Dep
     service.change_password(p.db, p.user, body.current_password, body.new_password, request)
 
 
+@router.patch("/me/email", status_code=204)
+def update_email(body: UpdateEmailIn, request: Request, p: Principal = Depends(get_principal)):
+    """Founder-only: change the login email address. Revokes all sessions (forces re-login)."""
+    if p.rank < 120:
+        from app.core.errors import AppError
+        raise AppError("FORBIDDEN", "Only the Founder can change their email here", 403)
+    service.update_email(p.db, p.user, str(body.new_email), request)
+
+
 def _team_info(db, e) -> dict:
     """Who my department and head are (shown on the employee dashboard). Names only: no scope-sensitive data."""
     from app.modules.org.models import Department, Employee
@@ -221,6 +286,8 @@ def me(p: Principal = Depends(get_principal)):
         comp = p.db.get(Company, e.company_id)
         if comp:
             comp_name = comp.name
+    from app.modules.reminders.service import allowed_reminder_types
+
     return {
         "user": {
             "id": p.user.id,
@@ -244,4 +311,5 @@ def me(p: Principal = Depends(get_principal)):
         "roles": p.roles,
         "rank": p.rank,
         "permissions": p.permissions,
+        "reminder_types": allowed_reminder_types(p.db, p),
     }

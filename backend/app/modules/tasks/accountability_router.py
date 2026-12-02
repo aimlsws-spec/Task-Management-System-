@@ -6,7 +6,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Request
 from pydantic import Field
 
-from app.core.deps import require
+from app.core.deps import get_principal, require
 from app.core.errors import NotFound
 from app.core.schemas import Strict
 from app.modules.rbac.policy import Principal
@@ -20,6 +20,11 @@ router = APIRouter(tags=["deadlines and delays"])
 class DeadlineIn(Strict):
     due_date: date
     reason: str = Field(min_length=10, max_length=2000)
+
+
+class SetDeadlineIn(Strict):
+    due_date: date
+    reason: str = Field("", max_length=2000)
 
 
 class ExtensionIn(DeadlineIn):
@@ -59,6 +64,13 @@ def _task(p: Principal, task_id: int) -> Task:
 def change_deadline(task_id: int, body: DeadlineIn, request: Request, p: Principal = Depends(require("task.view"))):
     t = _task(p, task_id)
     _hist, warnings = deadlines.change_deadline(p.db, p, t, body.due_date, body.reason, request)
+    return {"task": _detail(p, t), "warnings": warnings}
+
+
+@router.post("/tasks/{task_id}/set-deadline")
+def set_initial_deadline(task_id: int, body: SetDeadlineIn, request: Request, p: Principal = Depends(require("task.view"))):
+    t = _task(p, task_id)
+    _hist, warnings = deadlines.set_initial_deadline(p.db, p, t, body.due_date, body.reason, request)
     return {"task": _detail(p, t), "warnings": warnings}
 
 
@@ -125,3 +137,32 @@ def review_explanation(reason_id: int, body: DelayReviewIn, request: Request, p:
 def delay_queue(p: Principal = Depends(require("delay.review"))):
     """Overdue tasks with no valid explanation, and explanations waiting for your decision."""
     return delays.queue(p.db, p)
+
+
+@router.get("/me/deadline-misses")
+def my_deadline_misses(p: Principal = Depends(get_principal)):
+    """Self-service view for an employee to inspect how many times they missed a deadline, reasons added, and new deadlines granted."""
+    if p.employee is None:
+        return {
+            "employee_id": None,
+            "full_name": p.user.email,
+            "employee_code": "",
+            "job_title": None,
+            "total_misses": 0,
+            "currently_overdue": 0,
+            "revised_deadlines_count": 0,
+            "items": [],
+        }
+    return delays.employee_miss_history(p.db, p, p.employee.id)
+
+
+@router.get("/deadline-misses/summary")
+def deadline_misses_summary(p: Principal = Depends(require("task.view"))):
+    """Per-employee deadline miss summary for everyone in loop, managers/COO, CEO, Founder, or self."""
+    return delays.miss_summary(p.db, p)
+
+
+@router.get("/employees/{emp_id}/deadline-misses")
+def employee_deadline_misses(emp_id: int, p: Principal = Depends(require("task.view"))):
+    """Full deadline miss count & event history for a specific employee."""
+    return delays.employee_miss_history(p.db, p, emp_id)

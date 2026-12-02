@@ -11,7 +11,7 @@ from app.modules.rbac.models import Permission, Role, RolePermission
 log = logging.getLogger("tms.rbac")
 
 # Bump when the default matrix changes; system roles are then reset to the new defaults once.
-SEED_VERSION = 10  # v10: CEO holds employee.manage, hierarchy.manage, department.manage
+SEED_VERSION = 15  # v15: COO (manager) sees all company internal tasks, blockers, delays, reports, and dashboard overview
 
 # code -> (category, description)
 PERMISSIONS: dict[str, tuple[str, str]] = {
@@ -46,10 +46,10 @@ PERMISSIONS: dict[str, tuple[str, str]] = {
     "notification.rules.manage": ("admin", "Manage notification and reminder rules"),
 }
 
-# System administration settings belong to Admin and Owner (Owner has all).
+# System administration settings belong to Admin and Owner (Owner has all tenant-level permissions).
 ADMIN_ONLY = {
     "role.manage", "settings.manage", "notification.rules.manage",
-}  # fmt: skip
+}
 
 # roles: code -> (name, rank, description)
 ROLES: dict[str, tuple[str, int, str]] = {
@@ -78,13 +78,20 @@ ADMIN_ONLY_VIEW = {"audit.view"}
 def _matrix() -> dict[str, dict[str, str]]:
     org = "organization"
     work = {c: org for c in PERMISSIONS if c not in ADMIN_ONLY and c not in ADMIN_ONLY_VIEW}  # all work, no org setup, no audit log
-    owner = {c: org for c in PERMISSIONS}  # Owner holds ALL permissions across the entire system
+    owner = {c: org for c in PERMISSIONS}  # Founder holds ALL permissions
     admin = {c: org for c in ADMIN_ONLY} | {
         "employee.view": org, "employee.manage": org, "department.manage": org, "hierarchy.manage": org,
         "audit.view": org, "dashboard.view": "self"
     }
     mgmt_common = [c for c in _MGMT_TASK if c not in ("task.edit", "task.cancel")]
     manager = {c: "team" for c in mgmt_common}
+    manager["employee.manage"] = org
+    manager["department.manage"] = org
+    manager["hierarchy.manage"] = "team"
+    manager["task.edit"] = "team"
+    manager["task.cancel"] = "team"
+    for view_perm in ("task.view", "time.view", "delay.view", "blocker.view", "report.view", "report.export", "dashboard.view"):
+        manager[view_perm] = org
     head = {c: "department" for c in mgmt_common}
     sub_head = {c: "department" for c in mgmt_common}
     employee = {
@@ -94,7 +101,15 @@ def _matrix() -> dict[str, dict[str, str]]:
             "comment.create", "report.view", "report.export", "dashboard.view", "employee.view",
         )
     }  # fmt: skip
-    return {"admin": admin, "owner": owner, "ceo": dict(work), "manager": manager, "department_head": head, "sub_head": sub_head, "employee": employee}
+    return {
+        "admin": admin,
+        "owner": owner,
+        "ceo": dict(work),
+        "manager": manager,
+        "department_head": head,
+        "sub_head": sub_head,
+        "employee": employee,
+    }
 
 
 def seed_rbac(db: Session) -> None:

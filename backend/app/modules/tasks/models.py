@@ -11,6 +11,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -40,6 +41,7 @@ class Project(Base):
     status: Mapped[str] = mapped_column(String(20), default="active")  # active/on_hold/completed/archived
     starts_on: Mapped[date | None] = mapped_column(Date, nullable=True)
     ends_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    deadline_pending: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.utcnow)
     # ADR 003: what the owner expects at the end, who heads it, and how it was signed off
     expected_result: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -159,8 +161,9 @@ class Task(Base):
     status: Mapped[str] = mapped_column(String(20), default="assigned")
     assigned_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.utcnow)
     start_date: Mapped[date | None] = mapped_column(Date, nullable=True)
-    original_due_at: Mapped[datetime] = mapped_column(UTCDateTime)  # immutable once created
-    due_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    original_due_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)  # set at creation or by Head
+    due_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    deadline_pending: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
     deadline_version: Mapped[int] = mapped_column(Integer, default=1)
     extension_count: Mapped[int] = mapped_column(Integer, default=0)
     estimated_seconds: Mapped[int] = mapped_column(Integer)
@@ -249,6 +252,10 @@ class TaskDeadlineHistory(Base):
     changed_by_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     change_type: Mapped[str] = mapped_column(String(20))  # initial / extension / shorten
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    was_overdue: Mapped[bool] = mapped_column(Boolean, default=False)
+    delay_reason_id: Mapped[int | None] = mapped_column(
+        ForeignKey("task_delay_reasons.id", ondelete="SET NULL"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.utcnow)
 
 
@@ -263,6 +270,31 @@ class TaskAttachment(Base):
     stored_key: Mapped[str] = mapped_column(String(64), unique=True)
     mime_type: Mapped[str] = mapped_column(String(100))
     size_bytes: Mapped[int] = mapped_column(Integer)
+    sha256: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.utcnow)
+
+
+class VoiceNote(Base):
+    """Audio voice notes recorded or uploaded for Task or Project description / special note (or drafts before submit)."""
+
+    __tablename__ = "voice_notes"
+    __table_args__ = (
+        Index("ix_vn_task", "task_id"),
+        Index("ix_vn_project", "project_id"),
+        Index("ix_vn_uploader", "uploaded_by_user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(PK, primary_key=True)
+    company_id: Mapped[int | None] = mapped_column(ForeignKey("companies.id", ondelete="SET NULL"), nullable=True)
+    task_id: Mapped[int | None] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), nullable=True)
+    project_id: Mapped[int | None] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=True)
+    purpose: Mapped[str] = mapped_column(String(30), default="description")  # description | special_note | general
+    uploaded_by_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    original_name: Mapped[str] = mapped_column(String(255))
+    stored_key: Mapped[str] = mapped_column(String(64), unique=True)
+    mime_type: Mapped[str] = mapped_column(String(100))
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     sha256: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.utcnow)
 
@@ -410,5 +442,8 @@ from sqlalchemy import event, inspect  # noqa: E402
 
 @event.listens_for(Task, "before_update")
 def _protect_original_deadline(mapper, connection, target) -> None:
-    if inspect(target).attrs.original_due_at.history.has_changes():
-        raise RuntimeError("tasks.original_due_at is immutable")
+    hist = inspect(target).attrs.original_due_at.history
+    if hist.has_changes():
+        old_val = hist.deleted[0] if hist.deleted else None
+        if old_val is not None:
+            raise RuntimeError("tasks.original_due_at is immutable")

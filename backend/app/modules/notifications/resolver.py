@@ -55,11 +55,71 @@ def _users_with_role(db: Session, code: str) -> list[int]:
     return list(db.scalars(select(User.id).join(UserRole, UserRole.user_id == User.id).join(Role, Role.id == UserRole.role_id).where(Role.code == code, User.is_active.is_(True))))
 
 
+def _resolve_task_company_id(db: Session, task: Task | None, payload: dict) -> int | None:
+    if task is not None:
+        cid = getattr(task, "company_id", None)
+        if cid is not None:
+            return cid
+        if task.assignee_id:
+            cid = db.scalar(select(Employee.company_id).where(Employee.id == task.assignee_id))
+            if cid is not None:
+                return cid
+        if task.department_id:
+            cid = db.scalar(select(Department.company_id).where(Department.id == task.department_id))
+            if cid is not None:
+                return cid
+    return payload.get("company_id") if isinstance(payload, dict) else None
+
+
 def _selector_users(db: Session, selector: str, task: Task | None, actor_user_id: int | None, payload: dict) -> list[int]:
     kind, _, arg = selector.partition(":")
     if kind == "ACTOR":
         return [actor_user_id] if actor_user_id else []
     if kind == "ROLE":
+        if arg in ("owner", "ceo"):
+            from app.modules.org.models import Company, CompanyCEO
+
+            cid = _resolve_task_company_id(db, task, payload)
+            all_role_uids = _users_with_role(db, arg)
+            if not all_role_uids:
+                return []
+
+            if arg == "owner":
+                if cid is not None:
+                    co = db.get(Company, cid)
+                    if co and getattr(co, "founder_id", None):
+                        u = db.get(User, co.founder_id)
+                        return [u.id] if (u and u.is_active) else []
+                    # Fallback for legacy companies without founder_id: exclude founders bound to other companies
+                    other_founders = set(db.scalars(select(Company.founder_id).where(Company.founder_id.is_not(None), Company.id != cid)))
+                    other_emps = set(db.scalars(select(Employee.user_id).where(Employee.user_id.in_(all_role_uids), Employee.company_id.is_not(None), Employee.company_id != cid)))
+                    return [uid for uid in all_role_uids if uid not in other_founders and uid not in other_emps]
+                # Task has no company_id (single/default org task): exclude SaaS founders of specific separate companies
+                if task is not None:
+                    bound_founders = set(db.scalars(select(Company.founder_id).where(Company.founder_id.is_not(None))))
+                    bound_emps = set(db.scalars(select(Employee.user_id).where(Employee.user_id.in_(all_role_uids), Employee.company_id.is_not(None))))
+                    return [uid for uid in all_role_uids if uid not in bound_founders and uid not in bound_emps]
+                return all_role_uids
+
+            # arg == "ceo"
+            if cid is not None:
+                ceos = list(
+                    db.scalars(
+                        select(CompanyCEO.user_id)
+                        .join(User, User.id == CompanyCEO.user_id)
+                        .where(CompanyCEO.company_id == cid, User.is_active.is_(True))
+                    )
+                )
+                if ceos:
+                    return ceos
+                other_ceos = set(db.scalars(select(CompanyCEO.user_id).where(CompanyCEO.company_id != cid)))
+                other_emps = set(db.scalars(select(Employee.user_id).where(Employee.user_id.in_(all_role_uids), Employee.company_id.is_not(None), Employee.company_id != cid)))
+                return [uid for uid in all_role_uids if uid not in other_ceos and uid not in other_emps]
+            if task is not None:
+                bound_ceos = set(db.scalars(select(CompanyCEO.user_id)))
+                bound_emps = set(db.scalars(select(Employee.user_id).where(Employee.user_id.in_(all_role_uids), Employee.company_id.is_not(None))))
+                return [uid for uid in all_role_uids if uid not in bound_ceos and uid not in bound_emps]
+            return all_role_uids
         return _users_with_role(db, arg)
     after = payload.get("after") or {}
     if kind == "COMPANY_CEO":
@@ -98,6 +158,8 @@ def _selector_users(db: Session, selector: str, task: Task | None, actor_user_id
         return [u for u in dict.fromkeys(_user_of(db, i) for i in ids if i) if u]
     if kind == "TARGET_USER":  # one named person (e.g. someone just added to a project)
         return [int(after["user_id"])] if after.get("user_id") else []
+    if kind == "TARGET_USERS":  # explicit list of user IDs (e.g. heads responsible for setting deadline)
+        return [int(u) for u in after.get("target_user_ids", []) if u]
     if kind == "MENTIONED":  # people @mentioned in a comment
         return [int(u) for u in after.get("mentions", [])]
     if kind == "BLOCKER_RAISER":
@@ -126,8 +188,27 @@ def _selector_users(db: Session, selector: str, task: Task | None, actor_user_id
     if kind == "ANCESTOR_ROLE":
         return [u for u in (_user_of(db, e) for e in chain) if u and arg in role_codes(db, u)]
     if kind == "DEPARTMENT_HEAD":
-        head = db.scalar(select(Department.head_employee_id).where(Department.id == task.department_id))
-        return [u for u in (_user_of(db, head if head != task.assignee_id else None),) if u]
+        from app.modules.org.models import DepartmentHead
+
+        ids: list[int] = []
+        dept = db.get(Department, task.department_id)
+        if dept and dept.head_employee_id and dept.head_employee_id != task.assignee_id:
+            ids.append(dept.head_employee_id)
+        for eid in db.scalars(select(DepartmentHead.employee_id).where(DepartmentHead.department_id == task.department_id, DepartmentHead.role == "head")):
+            if eid != task.assignee_id and eid not in ids:
+                ids.append(eid)
+        return [u for u in (_user_of(db, i) for i in ids) if u]
+    if kind == "DEPARTMENT_SUBHEAD":
+        from app.modules.org.models import DepartmentHead
+
+        ids = []
+        dept = db.get(Department, task.department_id)
+        if dept and getattr(dept, "sub_head_employee_id", None) and dept.sub_head_employee_id != task.assignee_id:
+            ids.append(dept.sub_head_employee_id)
+        for eid in db.scalars(select(DepartmentHead.employee_id).where(DepartmentHead.department_id == task.department_id, DepartmentHead.role == "sub_head")):
+            if eid != task.assignee_id and eid not in ids:
+                ids.append(eid)
+        return [u for u in (_user_of(db, i) for i in ids) if u]
     return []
 
 

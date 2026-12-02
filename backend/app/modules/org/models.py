@@ -4,15 +4,21 @@ from decimal import Decimal
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    Column,
     Computed,
     Date,
     ForeignKey,
     Index,
+    Integer,
+    LargeBinary,
     Numeric,
     String,
+    Table,
+    Text,
     UniqueConstraint,
     text,
 )
+from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core import clock
@@ -26,8 +32,20 @@ class Company(Base):
     name: Mapped[str] = mapped_column(String(150))
     code: Mapped[str] = mapped_column(String(50), unique=True)
     logo_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    founder_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.utcnow)
+
+
+# Persistent binary storage for uploaded company logos (intentionally has no primary key or foreign keys).
+company_logos_table = Table(
+    "company_logos",
+    Base.metadata,
+    Column("filename", String(120), nullable=False, index=True),
+    Column("content_type", String(100), nullable=False),
+    Column("data", LargeBinary().with_variant(mysql.LONGBLOB, "mysql"), nullable=False),
+    Column("created_at", UTCDateTime, nullable=False, default=clock.utcnow),
+)
 
 
 class CompanyCEO(Base):
@@ -45,7 +63,7 @@ class Department(Base):
     __tablename__ = "departments"
 
     id: Mapped[int] = mapped_column(PK, primary_key=True)
-    company_id: Mapped[int | None] = mapped_column(ForeignKey("companies.id"), nullable=True, default=1)
+    company_id: Mapped[int | None] = mapped_column(ForeignKey("companies.id"), nullable=True, default=None)
     name: Mapped[str] = mapped_column(String(100), unique=True)
     code: Mapped[str] = mapped_column(String(30), unique=True)
     parent_id: Mapped[int | None] = mapped_column(ForeignKey("departments.id"), nullable=True)
@@ -105,7 +123,7 @@ class Employee(Base):
 
     id: Mapped[int] = mapped_column(PK, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True)
-    company_id: Mapped[int | None] = mapped_column(ForeignKey("companies.id"), nullable=True, default=1)
+    company_id: Mapped[int | None] = mapped_column(ForeignKey("companies.id"), nullable=True, default=None)
     employee_code: Mapped[str] = mapped_column(String(30), unique=True)
     full_name: Mapped[str] = mapped_column(String(150))
     phone: Mapped[str | None] = mapped_column(String(30), nullable=True)
@@ -114,9 +132,11 @@ class Employee(Base):
     # active / on_leave / inactive / pending_setup (signed up, has not yet chosen department + designation)
     status: Mapped[str] = mapped_column(String(20), default="active")
     joined_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    date_of_birth: Mapped[date | None] = mapped_column(Date, nullable=True)
     left_on: Mapped[date | None] = mapped_column(Date, nullable=True)
     daily_capacity_hours: Mapped[Decimal] = mapped_column(Numeric(4, 2), default=Decimal("8.50"))
     can_receive_tasks: Mapped[bool] = mapped_column(Boolean, default=True)
+    missed_deadline_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.utcnow)
 
 
@@ -153,6 +173,30 @@ class ManagerDepartment(Base):
     department_id: Mapped[int] = mapped_column(ForeignKey("departments.id"), primary_key=True)
 
 
+class OrgPosition(Base):
+    """Planned organizational hierarchy seat created by Founder, CEO, or COO before or while inviting people."""
+
+    __tablename__ = "org_positions"
+
+    id: Mapped[int] = mapped_column(PK, primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(120))
+    role_code: Mapped[str] = mapped_column(String(30), default="employee")
+    department_id: Mapped[int | None] = mapped_column(ForeignKey("departments.id", ondelete="SET NULL"), nullable=True)
+    parent_position_id: Mapped[int | None] = mapped_column(
+        ForeignKey("org_positions.id", ondelete="SET NULL"), nullable=True
+    )
+    reports_to_employee_id: Mapped[int | None] = mapped_column(
+        ForeignKey("employees.id", ondelete="SET NULL"), nullable=True
+    )
+    assigned_employee_id: Mapped[int | None] = mapped_column(
+        ForeignKey("employees.id", ondelete="SET NULL"), nullable=True
+    )
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.utcnow)
+
+
 class RoleInvite(Base):
     """An email the Admin has registered for a role (Owner, CEO, ...). Whoever signs up with exactly this email
     receives the role. One row per email; claimed once; never edited, only revoked while unclaimed (ADR 002)."""
@@ -162,8 +206,13 @@ class RoleInvite(Base):
     id: Mapped[int] = mapped_column(PK, primary_key=True)
     company_id: Mapped[int | None] = mapped_column(ForeignKey("companies.id"), nullable=True)
     department_id: Mapped[int | None] = mapped_column(ForeignKey("departments.id"), nullable=True)
+    position_id: Mapped[int | None] = mapped_column(ForeignKey("org_positions.id", ondelete="SET NULL"), nullable=True)
+    reports_to_employee_id: Mapped[int | None] = mapped_column(
+        ForeignKey("employees.id", ondelete="SET NULL"), nullable=True
+    )
     email: Mapped[str] = mapped_column(String(255), unique=True)
     role_id: Mapped[int] = mapped_column(ForeignKey("roles.id"))
+    post_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.utcnow)
     claimed_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)

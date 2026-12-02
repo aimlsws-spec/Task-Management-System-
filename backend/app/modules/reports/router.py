@@ -15,8 +15,17 @@ Priority = Literal["critical", "high", "medium", "low"]
 
 @router.get("/dashboard")
 def dashboard(p: Principal = Depends(require("dashboard.view", "task.view"))):
-    """Role-aware summary: company (Owner/CEO), team (Manager), department (Head), self (employee)."""
+    """Role-aware summary: company (Owner/CEO/COO), department (Head), self (employee)."""
     return service.dashboard(p.db, p)
+
+
+@router.get("/reports/recent-activity")
+def recent_activity(limit: int = 25, p: Principal = Depends(require("dashboard.view", "task.view"))):
+    """Recent internal tasks, assignments, transfers, blockers, and project milestones for CEO / COO / Founder."""
+    if not (set(p.roles) & {"owner", "ceo", "manager"}):
+        from app.core.errors import Forbidden
+        raise Forbidden("Only CEO, COO, and Founder can view organization-wide activity")
+    return service.recent_activity(p.db, p, limit=limit)
 
 
 @router.get("/reports")

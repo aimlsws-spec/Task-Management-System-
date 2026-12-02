@@ -55,6 +55,8 @@ def attempts(db: Session, t: Task) -> int:
 
 def add_progress(db: Session, p: Principal, t: Task, pct: int, note: str, request: Request) -> TaskUpdate:
     _assignee_only(p, t)
+    if t.due_at is None:
+        raise Conflict("DEADLINE_PENDING", "Waiting for Head to set the task deadline first")
     if t.status not in ("acknowledged", "in_progress", "on_hold", "blocked", "reopened"):
         raise AppError("PROGRESS_NOT_ALLOWED", "Start the task before reporting progress", 409)
     if len(note.strip()) < 3:
@@ -93,6 +95,8 @@ def unhold(db: Session, p: Principal, t: Task, request: Request) -> None:
 
 def _assurance(db: Session, p: Principal, t: Task, d: dict) -> TaskCompletionAssurance:
     _assignee_only(p, t)
+    if t.due_at is None:
+        raise Conflict("DEADLINE_PENDING", "Waiting for Head to set the task deadline first")
     if t.status != "in_progress":
         raise Conflict("NOT_IN_PROGRESS", "Start the task before finishing it" if t.status in ("assigned", "acknowledged", "reopened") else f"A {t.status.replace('_', ' ')} task cannot be finished")
     if len(d["summary"].strip()) < 5:
@@ -144,7 +148,7 @@ def complete(db: Session, p: Principal, t: Task, d: dict, request: Request) -> N
     sm.transition(db, t, "completed", p.user.id, "assignee", "Completed by assignee")
     t.completed_at, t.progress_pct = clock.utcnow(), 100
     _log(db, p, "TASK_COMPLETED", t, after={"attempt": a.attempt_no, "summary": a.summary, "tested": a.tested,
-                                           "late": t.completed_at > t.due_at}, request=request)  # fmt: skip
+                                           "late": bool(t.due_at and t.completed_at > t.due_at)}, request=request)  # fmt: skip
 
 
 def submit_for_review(db: Session, p: Principal, t: Task, d: dict, request: Request) -> None:

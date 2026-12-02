@@ -28,6 +28,7 @@ os.environ["TMS_TIME_TRACKING"] = "true"  # the timer suite needs it; tests/test
 for _k, _v in {
     "TMS_EMAIL_BACKEND": "log", "TMS_SMTP_HOST": "", "TMS_SMTP_USER": "", "TMS_SMTP_PASSWORD": "", "TMS_SMTP_PORT": "587",
     "TMS_SMTP_SECURITY": "starttls", "TMS_INLINE_JOBS": "false", "TMS_MAIL_AFTER_REQUEST": "false", "TMS_OTP_ENABLED": "false", "TMS_EMAIL_FROM": "SeaWind Tasks <no-reply@localhost>",
+    "TMS_COOKIE_SECURE": "false",
 }.items():
     os.environ[_k] = _v
 
@@ -67,7 +68,16 @@ def engine():
     eng = make_engine(TEST_URL)
     cfg = Config(str(_BACKEND / "alembic.ini"))
     cfg.set_main_option("script_location", str(_BACKEND / "alembic"))
-    command.downgrade(cfg, "base")  # clean slate on the dedicated *_test database
+    with eng.begin() as conn:
+        conn.execute(text("SET FOREIGN_KEY_CHECKS = 0"))
+        for tbl in conn.execute(
+            text(
+                "SELECT TABLE_NAME FROM information_schema.TABLES "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'"
+            )
+        ).scalars():
+            conn.execute(text(f"DROP TABLE IF EXISTS `{tbl.replace('`', '``')}`"))
+        conn.execute(text("SET FOREIGN_KEY_CHECKS = 1"))
     command.upgrade(cfg, "head")  # builds the schema through the real migrations
     # Seed the demo organization ONCE and remember it; every test then restores this snapshot, which is far
     # faster than re-creating 14 users (and their hierarchy) before each of hundreds of tests.

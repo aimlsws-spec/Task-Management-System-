@@ -3,6 +3,10 @@
 Revision ID: ${up_revision}
 Revises: ${down_revision | comma,n}
 Create Date: ${create_date}
+
+Note: All MySQL tables must use InnoDB with CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+(enforced automatically for op.create_table via app.core.db; include ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+COLLATE=utf8mb4_unicode_ci for any raw CREATE TABLE SQL).
 """
 from alembic import op
 import sqlalchemy as sa

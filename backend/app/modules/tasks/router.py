@@ -1,7 +1,7 @@
 from datetime import date
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import Field
 from sqlalchemy import select
@@ -11,8 +11,8 @@ from app.core.errors import AppError, NotFound
 from app.core.schemas import Strict
 from app.modules.rbac.policy import Principal
 from app.modules.tasks import attachments as att
-from app.modules.tasks import deadlines, delays, service, workflow
-from app.modules.tasks.models import PRIORITIES, Project, Task, TaskAttachment, TaskCategory, TaskType
+from app.modules.tasks import deadlines, delays, service, voice_notes, workflow
+from app.modules.tasks.models import PRIORITIES, Project, Task, TaskAttachment, TaskCategory, TaskType, VoiceNote
 from app.modules.timetracking import service as ts
 
 router = APIRouter(tags=["tasks"])
@@ -21,10 +21,12 @@ Priority = Literal["critical", "high", "medium", "low"]
 
 class TaskIn(Strict):
     title: str = Field(min_length=3, max_length=200)
-    description: str = Field(min_length=3, max_length=20000)
+    description: str = Field("", max_length=20000)
     instructions: str | None = Field(None, max_length=20000)
     special_note: str | None = Field(None, max_length=20000)
-    assignee_id: int
+    voice_note_ids: list[int] = Field(default_factory=list, max_length=20)
+    assignee_id: int | None = None
+    assignee_ids: list[int] | None = Field(default=None, max_length=50)
     priority: Priority = "medium"
     due_date: date | None = None
     start_date: date | None = None
@@ -42,9 +44,10 @@ class TaskIn(Strict):
 
 class TaskPatch(Strict):
     title: str | None = Field(None, min_length=3, max_length=200)
-    description: str | None = Field(None, min_length=3, max_length=20000)
+    description: str | None = Field(None, max_length=20000)
     instructions: str | None = Field(None, max_length=20000)
     special_note: str | None = Field(None, max_length=20000)
+    voice_note_ids: list[int] | None = Field(None, max_length=20)
     start_date: date | None = None
     estimated_hours: float | None = Field(None, gt=0, le=1000)
     company_id: int | None = None
@@ -134,15 +137,24 @@ def _detail(p: Principal, t: Task) -> dict:
     d["blockers"] = [b | {"actions": blk.actions_for(p, t, p.db.get(blk.TaskBlocker, b["id"]))} for b in blk.list_for_task(p.db, p, t)]
     d["open_blockers"] = sum(1 for b in d["blockers"] if b["status"] in blk.OPEN_BLOCKER)
     st = delays.state_for(p.db, t)
-    d["deadline"] = {"original_due_at": d["original_due_at"], "due_at": d["due_at"], "version": t.deadline_version,
-                     "extension_count": t.extension_count, "history": deadlines.history(p.db, t),
-                     "requests": deadlines.requests_for_task(p.db, t)}  # fmt: skip
+    d["deadline"] = {
+        "original_due_at": d["original_due_at"],
+        "due_at": d["due_at"],
+        "version": t.deadline_version,
+        "extension_count": t.extension_count,
+        "assignee_missed_count": db.scalar(select(service.Employee.missed_deadline_count).where(service.Employee.id == t.assignee_id)) or 0
+        if (db := p.db)
+        else 0,
+        "history": deadlines.history(p.db, t),
+        "requests": deadlines.requests_for_task(p.db, t),
+    }
     if delays.is_leadership(p) and not (p.employee and p.employee.id == t.assignee_id) and st["explanations"] and not st["released"]:
         st = st | {"awaiting_review": False, "latest_decision": None, "explanations": 0, "required": False, "why": None}  # not released yet
     d["delay"] = st | {"items": delays.explanations(p.db, t, p) if delays.can_see_explanations(p, t) else []}
     d |= workflow.detail_extras(p.db, t)
     d |= workflow.ownership_for(p.db, t)
     d["attachments"] = [_att(a) for a in p.db.scalars(select(TaskAttachment).where(TaskAttachment.task_id == t.id).order_by(TaskAttachment.id))]
+    d["voice_notes"] = voice_notes.list_for_task(p.db, t.id)
     return d
 
 
@@ -169,8 +181,18 @@ def list_tasks(
 
 @router.post("/tasks", status_code=201)
 def create_task(body: TaskIn, request: Request, p: Principal = Depends(require("task.create", "task.assign"))):
-    t, warnings = service.create_task(p.db, p, body.model_dump(), request)
-    return {"task": _detail(p, t), "warnings": warnings}
+    target_ids: list[int] = []
+    if body.assignee_ids:
+        target_ids.extend(body.assignee_ids)
+    if body.assignee_id is not None:
+        target_ids.append(body.assignee_id)
+    target_ids = list(dict.fromkeys(target_ids))
+    if not target_ids:
+        raise AppError("ASSIGNEE_REQUIRED", "Select at least one person to assign this task to", 422)
+    payload = body.model_dump()
+    tasks, warnings = service.create_tasks_for_assignees(p.db, p, payload, target_ids, request)
+    details = [_detail(p, t) for t in tasks]
+    return {"task": details[0], "tasks": details, "count": len(details), "warnings": warnings}
 
 
 @router.get("/tasks/{task_id}")
@@ -183,6 +205,15 @@ def patch_task(task_id: int, body: TaskPatch, request: Request, p: Principal = D
     t = service.get_visible_task(p.db, p, task_id)
     service.update_task(p.db, p, t, body.model_dump(exclude_unset=True), request)
     return _detail(p, t)
+
+
+@router.delete("/tasks/{task_id}", status_code=204)
+def delete_task(task_id: int, request: Request, p: Principal = Depends(require("task.view"))):
+    if not service.is_leadership(p):
+        from app.core.errors import Forbidden
+        raise Forbidden("Only CEO and Founder have authority to delete tasks")
+    t = service.get_visible_task(p.db, p, task_id)
+    service.delete_task(p.db, p, t, request)
 
 
 @router.post("/tasks/{task_id}/reassign")
@@ -359,6 +390,52 @@ def download(att_id: int, p: Principal = Depends(require("task.view"))):
     return FileResponse(path, media_type=a.mime_type, filename=a.original_name, content_disposition_type="attachment")
 
 
+# ---------------------------------------------------------------- voice notes
+
+
+@router.post("/voice-notes", status_code=201)
+async def upload_voice_note(
+    request: Request,
+    file: UploadFile = File(...),
+    purpose: Literal["description", "special_note", "general"] = Form("description"),
+    duration_seconds: int | None = Form(None),
+    task_id: int | None = Form(None),
+    project_id: int | None = Form(None),
+    p: Principal = Depends(get_principal),
+):
+    vn = await voice_notes.save_upload(
+        p.db, p, file, request,
+        purpose=purpose,
+        duration_seconds=duration_seconds,
+        task_id=task_id,
+        project_id=project_id,
+    )
+    return voice_notes.serialize(p.db, vn)
+
+
+@router.get("/voice-notes/{voice_id}/stream")
+def stream_voice_note(voice_id: int, download: bool = False, p: Principal = Depends(get_principal)):
+    vn = p.db.get(VoiceNote, voice_id)
+    if vn is None:
+        raise NotFound("Voice note")
+    voice_notes.ensure_visible(p.db, p, vn)
+    path = voice_notes.file_path(vn)
+    return FileResponse(
+        path,
+        media_type=vn.mime_type,
+        filename=vn.original_name,
+        content_disposition_type="attachment" if download else "inline",
+    )
+
+
+@router.delete("/voice-notes/{voice_id}", status_code=204)
+def remove_voice_note(voice_id: int, request: Request, p: Principal = Depends(get_principal)):
+    vn = p.db.get(VoiceNote, voice_id)
+    if vn is None:
+        raise NotFound("Voice note")
+    voice_notes.delete_voice_note(p.db, p, vn, request)
+
+
 # ---------------------------------------------------------------- projects + form metadata
 
 
@@ -370,7 +447,12 @@ def task_meta(company_id: int | None = None, p: Principal = Depends(get_principa
     allowed_projects = []
     for x in db.scalars(select(Project).where(Project.status == "active").order_by(Project.name)):
         if (company_id is None or getattr(x, "company_id", 1) == company_id) and p.can_access_company(getattr(x, "company_id", 1)) and proj.can_view(db, p, x):
-            allowed_projects.append({"id": x.id, "code": x.code, "name": x.name, "company_id": getattr(x, "company_id", 1)})
+            assigner_emp_id = p.employee.id if p.employee else None
+            allowed_projects.append({
+                "id": x.id, "code": x.code, "name": x.name,
+                "company_id": getattr(x, "company_id", 1),
+                "has_head": bool(proj.loop.project_explicit_mediators(db, x, assigner_emp_id=assigner_emp_id)),
+            })
     return {
         "priorities": list(PRIORITIES),
         "categories": [{"id": c.id, "name": c.name} for c in db.scalars(select(TaskCategory).where(TaskCategory.is_active.is_(True)).order_by(TaskCategory.name))],

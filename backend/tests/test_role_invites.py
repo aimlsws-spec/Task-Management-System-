@@ -286,3 +286,20 @@ def test_an_invitation_can_be_sent_again_until_it_is_claimed(client, as_user, se
     assert client.post(f"{API}/role-invites/{iid}/resend", headers=as_user("owner")).status_code == 409
     for who in ("ceo", "abc"):
         assert client.post(f"{API}/role-invites/{iid}/resend", headers=as_user(who)).status_code == 403
+
+
+def test_invite_info_endpoint(client, as_user, seeded):
+    invite(client, as_user, "invited_person@company.example", "ceo")
+    r = client.get(f"{API}/auth/invite-info?email=invited_person@company.example")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["invited"] is True
+    assert data["role_code"] == "ceo"
+    assert data["role_name"] == "CEO"
+    assert data["is_executive"] is True
+    assert data["company_id"] == 1
+
+    r_none = client.get(f"{API}/auth/invite-info?email=notinvited@company.example")
+    assert r_none.status_code == 200
+    assert r_none.json()["invited"] is False
+

@@ -54,8 +54,8 @@ class Settings(BaseSettings):
     otp_max_attempts: int = 5
     otp_resend_seconds: int = 30
     otp_max_sends: int = 5
-    # The product runs on deadlines only. The timer engine stays in the code (and its tests) behind this switch.
-    time_tracking: bool = False
+    # Active time tracking (Start / Pause / End timer + Daily Manual Hours + Average Hours)
+    time_tracking: bool = True
     # A task is not late until this many minutes after its deadline (then an employee must give a reason)
     overdue_grace_minutes: int = 40
     upload_dir: str = "uploads"  # relative paths resolve against the backend folder
@@ -66,6 +66,10 @@ class Settings(BaseSettings):
     ai_gemini_model: str = "gemini-3.5-flash"
     ai_openrouter_models: str = "openrouter/free,google/gemma-4-26b-a4b-it:free,nvidia/nemotron-3.5-lightning:free"
     ai_provider: str = "auto"  # auto | gemini | openrouter | heuristic
+    # Speech-to-Text (Free local faster-whisper + optional Gemini multimodal fallback)
+    stt_provider: str = "auto"  # auto | faster_whisper | gemini
+    whisper_model: str = "base"  # tiny | base | small
+    whisper_language: str = ""  # blank = auto-detect, or ISO code like 'en'
 
 
 @lru_cache

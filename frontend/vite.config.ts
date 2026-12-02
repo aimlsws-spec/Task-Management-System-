@@ -8,7 +8,9 @@ export default defineConfig({
   define: { __BUILD_ID__: JSON.stringify(new Date().toISOString().slice(0, 16).replace("T", " ") + " UTC") },
   resolve: { alias: { "@": path.resolve(__dirname, "src") } },
   server: {
+    host: true,
     port: 5173,
+    allowedHosts: true,
     proxy: { "/api": { target: "http://localhost:8000", changeOrigin: true } },
   },
 });

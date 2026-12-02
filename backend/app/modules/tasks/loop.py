@@ -84,6 +84,114 @@ def effective_heads(db: Session, t: Task) -> list[int]:
     return valid
 
 
+def _filter_intermediate_heads(db: Session, emp_ids: list[int], exclude_ids: set[int] | int | None = None) -> list[int]:
+    from app.modules.org.service import _is_top_leadership_emp
+
+    if isinstance(exclude_ids, int):
+        excluded = {exclude_ids}
+    else:
+        excluded = set(exclude_ids or ())
+    out: list[int] = []
+    for hid in emp_ids:
+        if not hid or hid in excluded or hid in out:
+            continue
+        emp = _active(db, hid)
+        if emp is not None and not _is_top_leadership_emp(db, emp):
+            out.append(hid)
+    return out
+
+
+def _mediators_for_employee(
+    db: Session, emp: Employee, assigner_emp: Employee | None, exclude: set[int], dept_id: int | None = None
+) -> list[int]:
+    """Resolve the active intermediate Head / SubHead / Manager sitting between `assigner_emp` and `emp`."""
+    from app.modules.org.service import mediator_ids_between
+
+    mediators = mediator_ids_between(db, assigner_emp, emp)
+    if not mediators:
+        return []
+    mediator_set = set(mediators)
+    resolved_dept_id = dept_id if dept_id is not None else emp.department_id
+    if resolved_dept_id:
+        from app.modules.org import models as org_models
+
+        dl = org_models.department_leaders(db, resolved_dept_id)
+        # Department heads / sub-heads qualify only when they actually sit in the chain below `assigner_emp`
+        dept_heads = _filter_intermediate_heads(
+            db, [h for h in (dl["heads"] + dl["sub_heads"]) if h in mediator_set], exclude
+        )
+        if dept_heads:
+            return dept_heads
+    return _filter_intermediate_heads(db, [mediators[0]], exclude)
+
+
+def project_explicit_mediators(db: Session, pr: Project, assigner_emp_id: int | None = None) -> list[int]:
+    """Explicit Project Head / SubHead IDs that act as intermediate mediators for `assigner_emp_id`."""
+    creator_id = assigner_emp_id if assigner_emp_id is not None else getattr(pr, "owner_employee_id", None)
+    exclude = {i for i in (pr.assignee_id, creator_id) if i}
+    return _filter_intermediate_heads(db, project_head_ids(db, pr), exclude)
+
+
+def deadline_head_ids_for_task(db: Session, t: Task, assigner_emp_id: int | None = None) -> list[int]:
+    """Responsible intermediate heads who set the deadline when an assigner creates a task without a deadline:
+    1. Explicit Task Head / SubHead (excluding assigner, assignee, and CEO/Founder)
+    2. Explicit Project Head / SubHead (excluding assigner, assignee, and CEO/Founder)
+    3. Assignee's intermediate mediator(s) between assigner and assignee (Department Head / SubHead / Manager).
+    Returns [] whenever there is no mediator between assigner and assignee."""
+    creator_id = assigner_emp_id if assigner_emp_id is not None else getattr(t, "assigned_by_id", None)
+    exclude = {i for i in (t.assignee_id, creator_id) if i}
+    t_heads = _filter_intermediate_heads(db, task_head_ids(db, t), exclude)
+    if t_heads:
+        return t_heads
+    if t.project_id:
+        pr = db.get(Project, t.project_id)
+        if pr:
+            pr_heads = _filter_intermediate_heads(db, project_head_ids(db, pr), exclude)
+            if pr_heads:
+                return pr_heads
+    if t.assignee_id:
+        emp = db.get(Employee, t.assignee_id)
+        if emp is None:
+            return []
+        assigner_emp = db.get(Employee, creator_id) if creator_id else None
+        dept = _assignee_department(db, t)
+        return _mediators_for_employee(db, emp, assigner_emp, exclude, dept_id=(dept.id if dept else None))
+    return []
+
+
+def deadline_head_ids_for_project(db: Session, pr: Project, assigner_emp_id: int | None = None) -> list[int]:
+    """Responsible intermediate heads who set the deadline when an assigner creates a project without a deadline:
+    1. Explicit Project Head / SubHead (excluding assigner, assignee, and CEO/Founder)
+    2. Intermediate mediator(s) sitting between assigner and project assignee/members."""
+    creator_id = assigner_emp_id if assigner_emp_id is not None else getattr(pr, "owner_employee_id", None)
+    exclude = {i for i in (pr.assignee_id, creator_id) if i}
+    heads = _filter_intermediate_heads(db, project_head_ids(db, pr), exclude)
+    if heads:
+        return heads
+
+    assigner_emp = db.get(Employee, creator_id) if creator_id else None
+    candidates: list[int] = [pr.assignee_id] if pr.assignee_id else []
+    candidates.extend(db.scalars(select(ProjectMember.employee_id).where(ProjectMember.project_id == pr.id)).all())
+
+    has_top_level_only = False
+    for cand_id in candidates:
+        emp = db.get(Employee, cand_id)
+        if emp is None:
+            continue
+        found = _mediators_for_employee(db, emp, assigner_emp, exclude)
+        if not found:
+            has_top_level_only = True
+            continue
+        return found
+
+    if not candidates and pr.department_id and not has_top_level_only:
+        from app.modules.org import models as org_models
+
+        dl = org_models.department_leaders(db, pr.department_id)
+        return _filter_intermediate_heads(db, dl["heads"] + dl["sub_heads"], exclude)
+    return []
+
+
 def named_head_id(db: Session, t: Task) -> int | None:
     """A head somebody chose for this task or its project (not the department fallback)."""
     t_heads = task_head_ids(db, t)
@@ -201,13 +309,15 @@ def loop_employee_ids(db: Session, t: Task) -> list[int]:
     ids: list[int | None] = [t.assignee_id, t.assigned_by_id]
     ids.extend(effective_heads(db, t))
     ids.extend(qa_ids(db, t))
-    # Also keep department head and subhead in loop
+    # Also keep all department heads and subheads in loop
     dept = _assignee_department(db, t)
     if dept:
-        if dept.head_employee_id:
-            ids.append(dept.head_employee_id)
-        if getattr(dept, "sub_head_employee_id", None):
-            ids.append(dept.sub_head_employee_id)
+        from app.modules.org import models as org_models
+
+        dl = org_models.department_leaders(db, dept.id)
+        for h in dl["heads"] + dl["sub_heads"]:
+            if h:
+                ids.append(h)
     if t.project_id:
         pr = db.get(Project, t.project_id)
         if pr is not None:
@@ -224,3 +334,36 @@ def loop_employee_ids(db: Session, t: Task) -> list[int]:
 
 def is_in_loop(db: Session, t: Task, employee_id: int | None) -> bool:
     return employee_id is not None and employee_id in loop_employee_ids(db, t)
+
+
+def is_in_approval_loop(db: Session, p, t: Task) -> bool:
+    """True if caller is an in-loop head, subhead, reporting manager/COO, task creator, or has org/company authority."""
+    me = p.employee.id if p.employee else -1
+    if me <= 0 or me == t.assignee_id:
+        return p.rank >= 90 and p.can_access_company(getattr(t, "company_id", 1))
+    if t.assigned_by_id == me:
+        return True
+    if me in effective_heads(db, t):
+        return True
+    from app.modules.notifications.resolver import manager_chain
+
+    if me in manager_chain(db, t.assignee_id):
+        return True
+    from app.modules.org.models import DepartmentHead, ManagerDepartment
+
+    if db.scalar(
+        select(ManagerDepartment.department_id).where(
+            ManagerDepartment.employee_id == me,
+            ManagerDepartment.department_id == t.department_id,
+        )
+    ):
+        return True
+    dept = _assignee_department(db, t)
+    if dept and db.scalar(
+        select(DepartmentHead.id).where(
+            DepartmentHead.department_id == dept.id,
+            DepartmentHead.employee_id == me,
+        )
+    ):
+        return True
+    return False

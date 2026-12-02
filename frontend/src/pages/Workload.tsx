@@ -6,7 +6,7 @@ import { LevelBadge, LoadBar, PriorityCounts, type Workload } from "@/components
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 
-/** How much work each person carries. Owner/CEO see everyone, the Manager their team, a head their department. */
+/** How much work each person carries. Founder/CEO see everyone, the Manager their team, a head their department. */
 export function WorkloadPage() {
   const { can } = useAuth();
   const q = useQuery({ queryKey: ["workload"], queryFn: () => api<Workload[]>("/workload") });

@@ -44,7 +44,8 @@ class ProjectIn(Strict):
     points: list[PointIn] = Field(default_factory=list, max_length=200)
     department_id: int | None = None
     starts_on: date | None = None
-    ends_on: date  # the project deadline: mandatory
+    ends_on: date | None = None  # optional for Founder / CEO / COO (Head sets later)
+    voice_note_ids: list[int] = Field(default_factory=list, max_length=20)
 
 
 class ProjectPatch(Strict):
@@ -65,6 +66,7 @@ class ProjectPatch(Strict):
     member_ids: list[int] | None = Field(None, max_length=500)
     starts_on: date | None = None
     ends_on: date | None = None
+    voice_note_ids: list[int] | None = Field(None, max_length=20)
 
 
 class AssignPointIn(Strict):
@@ -75,6 +77,7 @@ class AssignPointIn(Strict):
     estimated_hours: float | None = Field(None, gt=0, le=1000)
     instructions: str | None = Field(None, max_length=20000)
     special_note: str | None = Field(None, max_length=20000)
+    voice_note_ids: list[int] = Field(default_factory=list, max_length=20)
     category_id: int | None = None
     type_id: int | None = None
     head_employee_id: int | None = None
@@ -86,6 +89,10 @@ class AssignPointIn(Strict):
 
 class CompleteIn(Strict):
     note: str | None = Field(None, max_length=2000)
+
+
+class SetProjectDeadlineIn(Strict):
+    ends_on: date
 
 
 @router.get("/projects")
@@ -105,11 +112,11 @@ def get_project(project_id: int, p: Principal = Depends(get_principal)):
 
 
 @router.patch("/projects/{project_id}")
-def patch_project(project_id: int, body: ProjectPatch, request: Request, p: Principal = Depends(get_principal)):
-    if not (projects.is_leadership(p) and p.has("project.manage")):
-        from app.core.errors import Forbidden
-        raise Forbidden("Only Owner and CEO have authority to edit projects")
+def patch_project(project_id: int, body: ProjectPatch, request: Request, p: Principal = Depends(require("project.manage"))):
     pr = projects.get_project(p.db, project_id)
+    if not projects.can_edit_project(p, pr):
+        from app.core.errors import Forbidden
+        raise Forbidden("Only CEO, Founder, or the project creator can edit this project")
     projects.update_project(p.db, p, pr, body.model_dump(exclude_unset=True), request)
     return projects.detail(p.db, p, pr)
 
@@ -162,5 +169,43 @@ def assign_point(project_id: int, point_id: int, body: AssignPointIn, request: R
 @router.post("/projects/{project_id}/complete")
 def complete_project(project_id: int, body: CompleteIn, request: Request, p: Principal = Depends(get_principal)):
     pr = projects.complete_project(p.db, p, project_id, body.note, request)
+    return projects.detail(p.db, p, pr)
+
+
+@router.post("/projects/{project_id}/set-deadline")
+def set_project_deadline(project_id: int, body: SetProjectDeadlineIn, request: Request, p: Principal = Depends(get_principal)):
+    pr = projects.visible_project(p.db, p, project_id)
+    pr = projects.set_project_deadline(p.db, p, pr, body.ends_on, request)
+    return projects.detail(p.db, p, pr)
+
+
+class ProjectStartIn(Strict):
+    switch: bool = False
+
+
+@router.post("/projects/{project_id}/start")
+def start_project_timer(project_id: int, request: Request, body: ProjectStartIn | None = None, p: Principal = Depends(require("task.view"))):
+    from app.modules.timetracking import service as ts
+
+    pr = projects.visible_project(p.db, p, project_id)
+    ts.start_project_timer(p.db, p, pr, bool(body and body.switch), request)
+    return projects.detail(p.db, p, pr)
+
+
+@router.post("/projects/{project_id}/pause")
+def pause_project_timer(project_id: int, request: Request, p: Principal = Depends(require("task.view"))):
+    from app.modules.timetracking import service as ts
+
+    pr = projects.visible_project(p.db, p, project_id)
+    ts.stop_project_timer(p.db, p, pr, "paused", request)
+    return projects.detail(p.db, p, pr)
+
+
+@router.post("/projects/{project_id}/stop")
+def stop_project_timer(project_id: int, request: Request, p: Principal = Depends(require("task.view"))):
+    from app.modules.timetracking import service as ts
+
+    pr = projects.visible_project(p.db, p, project_id)
+    ts.stop_project_timer(p.db, p, pr, "stopped", request)
     return projects.detail(p.db, p, pr)
 

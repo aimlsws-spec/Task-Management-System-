@@ -43,7 +43,7 @@ export function PendingApproval() {
                 </span>
               </div>
               <p className="text-xs text-amber-800 leading-relaxed">
-                Your request to join has been dispatched to the company's CEO and Owner. You will be granted full employee access as soon as leadership approves it.
+                Your request to join has been dispatched to the company's CEO and Founder. You will be granted full employee access as soon as leadership approves it.
               </p>
             </div>
           </div>
@@ -73,7 +73,7 @@ export function PendingApproval() {
             <div className="flex justify-between py-2">
               <span className="text-slate-500">Account Status</span>
               <span className="inline-flex items-center gap-1 font-semibold text-amber-600">
-                <span>⏳</span> Pending CEO / Owner Decision
+                <span>⏳</span> Pending CEO / Founder Decision
               </span>
             </div>
           </div>

@@ -10,13 +10,13 @@ from app.modules.audit import service as audit
 from app.modules.auth.models import User
 from app.modules.auth.service import revoke_all_sessions
 from app.modules.notifications import direct
-from app.modules.org.models import Company, Department, Employee, RoleInvite
+from app.modules.org.models import Company, Department, Employee, OrgPosition, RoleInvite
 from app.modules.rbac.models import Role, UserRole
 from app.modules.rbac.policy import Principal
 
 MGMT_CODE = "MGMT"
 # Roles whose holders belong to Management and skip the department/designation onboarding.
-MANAGEMENT_ROLES = {"owner": "Owner", "ceo": "CEO", "manager": "Manager"}
+MANAGEMENT_ROLES = {"owner": "Founder", "ceo": "CEO", "manager": "Manager"}
 # Who a newly invited management person reports to: the first active holder of one of these roles.
 BOSS_ROLES = {"ceo": ["owner"], "manager": ["ceo", "owner"]}
 
@@ -31,12 +31,21 @@ def invite_dict(db: Session, i: RoleInvite) -> dict:
     co = db.get(Company, cid) if cid else None
     dept_id = getattr(i, "department_id", None)
     dept = db.get(Department, dept_id) if dept_id else None
+    pos_id = getattr(i, "position_id", None)
+    pos = db.get(OrgPosition, pos_id) if pos_id else None
+    rep_id = getattr(i, "reports_to_employee_id", None)
+    rep = db.get(Employee, rep_id) if rep_id else None
     return {
         "id": i.id, "email": i.email, "role_code": role.code, "role_name": role.name,
+        "post_name": getattr(i, "post_name", None) or (pos.title if pos else None) or role.name,
         "company_id": cid,
         "company_name": co.name if co else None,
         "department_id": dept_id,
         "department_name": dept.name if dept else None,
+        "position_id": pos_id,
+        "position_title": pos.title if pos else None,
+        "reports_to_employee_id": rep_id,
+        "reports_to_name": rep.full_name if rep else None,
         "claimed": i.claimed_at is not None,
         "claimed_at": i.claimed_at.isoformat() + "Z" if i.claimed_at else None,
         "created_at": i.created_at.isoformat() + "Z",
@@ -45,12 +54,13 @@ def invite_dict(db: Session, i: RoleInvite) -> dict:
 
 def list_invites(db: Session, p: Principal | None = None) -> list[dict]:
     q = select(RoleInvite).order_by(RoleInvite.id.desc())
-    if p and not ("admin" in p.roles or "owner" in p.roles):
+    if p:
         cids = p.company_ids()
         if cids is not None:
             q = q.where(RoleInvite.company_id.in_(cids))
-        roles = set(db.scalars(select(Role.id).where(Role.rank < p.rank)))
-        q = q.where(RoleInvite.role_id.in_(roles))
+        if not ("admin" in p.roles or "owner" in p.roles):
+            roles = set(db.scalars(select(Role.id).where(Role.rank < p.rank)))
+            q = q.where(RoleInvite.role_id.in_(roles))
     return [invite_dict(db, i) for i in db.scalars(q)]
 
 
@@ -62,17 +72,45 @@ def create_invite(
     request: Request,
     company_id: int | None = None,
     department_id: int | None = None,
+    post_name: str | None = None,
+    position_id: int | None = None,
+    reports_to_employee_id: int | None = None,
 ) -> RoleInvite:
     email = norm(email)
+    cid = company_id or (p.employee.company_id if p.employee and getattr(p.employee, "company_id", None) else 1)
+
+    pos = None
+    if position_id is not None:
+        pos = db.get(OrgPosition, position_id)
+        if pos is None:
+            raise NotFound("Hierarchy position")
+        if pos.company_id != cid:
+            if company_id is None and p.can_access_company(pos.company_id):
+                cid = pos.company_id
+            else:
+                raise Forbidden("Selected hierarchy position does not belong to this company")
+        if pos.assigned_employee_id is not None:
+            raise Conflict("POSITION_OCCUPIED", "This hierarchy position is already filled by an active employee")
+        existing_pos_inv = db.scalar(select(RoleInvite.id).where(RoleInvite.position_id == pos.id, RoleInvite.claimed_at.is_(None)))
+        if existing_pos_inv is not None:
+            raise Conflict("POSITION_INVITED", "An invitation has already been sent for this hierarchy position")
+        if not role_code or role_code == "auto":
+            role_code = pos.role_code
+        if department_id is None and pos.department_id is not None:
+            department_id = pos.department_id
+        if not post_name and pos.title:
+            post_name = pos.title
+        if reports_to_employee_id is None and pos.reports_to_employee_id is not None:
+            reports_to_employee_id = pos.reports_to_employee_id
+
     role = db.scalar(select(Role).where(Role.code == role_code))
-    if role is None or role.code == "admin":  # Admin accounts are only ever created by bootstrap-admin
-        raise AppError("INVALID_ROLE", "Choose Owner, CEO, Manager, Department Head, SubHead or Employee", 422)
-    if role.rank >= p.rank and "admin" not in p.roles and "owner" not in p.roles:
+    if role is None or role.code == "admin":  # Admin accounts are created only via CLI / Admin setup
+        raise AppError("INVALID_ROLE", "Choose Founder, CEO, Manager, Department Head, SubHead or Employee", 422)
+    if role.rank > p.rank or (role.rank >= p.rank and "admin" not in p.roles and "owner" not in p.roles):
         raise Forbidden("You cannot grant a role at or above your own rank")
     if db.scalar(select(RoleInvite.id).where(RoleInvite.email == email)):
         raise Conflict("INVITE_EXISTS", "This email already has a role registered")
 
-    cid = company_id or (p.employee.company_id if p.employee and getattr(p.employee, "company_id", None) else 1)
     if not p.can_access_company(cid):
         raise Forbidden("You cannot create invitations for this company")
 
@@ -84,12 +122,27 @@ def create_invite(
         if dept.company_id is not None and dept.company_id != cid:
             raise Forbidden("The selected department does not belong to this company")
 
+    if reports_to_employee_id is not None:
+        from app.modules.org.models import employee_company_ids
+
+        boss = db.get(Employee, reports_to_employee_id)
+        if boss is None or boss.status == "inactive":
+            raise AppError("INVALID_MANAGER", "Selected manager must be an active employee", 422)
+        boss_cids = employee_company_ids(db, boss)
+        if boss_cids is not None and cid not in boss_cids:
+            raise Forbidden("Selected manager does not belong to this company")
+
+    clean_post_name = post_name.strip()[:100] if post_name and post_name.strip() else None
+
     inv = RoleInvite(
         email=email,
         role_id=role.id,
         created_by=p.user.id,
         company_id=cid,
         department_id=dept.id if dept else None,
+        position_id=pos.id if pos else None,
+        reports_to_employee_id=reports_to_employee_id,
+        post_name=clean_post_name,
     )
     db.add(inv)
     db.flush()
@@ -102,6 +155,16 @@ def create_invite(
             from app.modules.org.models import CompanyCEO
             if not db.scalar(select(CompanyCEO.company_id).where(CompanyCEO.company_id == cid, CompanyCEO.user_id == user.id)):
                 db.add(CompanyCEO(company_id=cid, user_id=user.id, granted_by_user_id=p.user.id))
+        existing_emp = db.scalar(select(Employee).where(Employee.user_id == user.id))
+        if existing_emp is not None and pos is not None:
+            from app.modules.org.positions import sync_assigned_position
+
+            pos.assigned_employee_id = existing_emp.id
+            sync_assigned_position(db, pos, existing_emp.id, p.user.id, request)
+        elif existing_emp is not None and reports_to_employee_id is not None:
+            from app.modules.org.service import set_manager
+
+            set_manager(db, p, existing_emp.id, reports_to_employee_id, request, audit_it=False)
         db.flush()
         revoke_all_sessions(db, user)
 
@@ -114,6 +177,7 @@ def create_invite(
         user_id=user.id if user else None,
         company_name=comp.name if comp else None,
         dept_name=dept.name if dept else None,
+        request=request,
     )
     audit.log(
         db,
@@ -141,6 +205,7 @@ def _send_invitation(
     user_id: int | None,
     company_name: str | None = None,
     dept_name: str | None = None,
+    request: Request | None = None,
 ) -> None:
     direct.invitation(
         db,
@@ -150,6 +215,7 @@ def _send_invitation(
         user_id,
         company_name=company_name,
         dept_name=dept_name,
+        request=request,
     )
 
 
@@ -175,6 +241,7 @@ def resend_invite(db: Session, p: Principal, invite_id: int, request: Request) -
         user_id=None,
         company_name=comp.name if comp else None,
         dept_name=dept.name if dept else None,
+        request=request,
     )
     audit.log(db, p.user.id, "ROLE_INVITE_RESENT", "role_invite", inv.id, after={"email": inv.email}, request=request)
     return inv
@@ -227,37 +294,86 @@ def apply_at_signup(db: Session, inv: RoleInvite, user: User, emp: Employee, req
             if not db.scalar(select(CompanyCEO.company_id).where(CompanyCEO.company_id == cid, CompanyCEO.user_id == user.id)):
                 db.add(CompanyCEO(company_id=cid, user_id=user.id, granted_by_user_id=inv.created_by))
 
+    if getattr(inv, "post_name", None):
+        emp.job_title = inv.post_name[:100]
+    elif not emp.job_title:
+        emp.job_title = role.name
+
     dept_id = getattr(inv, "department_id", None)
+    pos_id = getattr(inv, "position_id", None)
+    explicit_boss_id = getattr(inv, "reports_to_employee_id", None)
+    pos = db.get(OrgPosition, pos_id) if pos_id else None
+
     if dept_id:
         dept = db.get(Department, dept_id)
         if dept and dept.is_active:
             emp.department_id = dept.id
             emp.status = "active"
             if not emp.job_title:
-                emp.job_title = role.name
+                emp.job_title = (pos.title if pos else None) or role.name
             db.flush()
             if role.code == "department_head":
-                db.add(DepartmentHead(department_id=dept.id, employee_id=emp.id, role="head"))
+                if not db.scalar(select(DepartmentHead.id).where(DepartmentHead.department_id == dept.id, DepartmentHead.employee_id == emp.id, DepartmentHead.role == "head")):
+                    db.add(DepartmentHead(department_id=dept.id, employee_id=emp.id, role="head"))
+                if not dept.head_employee_id:
+                    dept.head_employee_id = emp.id
             elif role.code == "sub_head":
-                db.add(DepartmentHead(department_id=dept.id, employee_id=emp.id, role="sub_head"))
-            boss = default_manager_id(db, dept, exclude_employee_id=emp.id)
-            if boss is not None:
-                set_manager(db, _System(inv.created_by), emp.id, boss, request, audit_it=False)
+                if not db.scalar(select(DepartmentHead.id).where(DepartmentHead.department_id == dept.id, DepartmentHead.employee_id == emp.id, DepartmentHead.role == "sub_head")):
+                    db.add(DepartmentHead(department_id=dept.id, employee_id=emp.id, role="sub_head"))
+                if not dept.sub_head_employee_id:
+                    dept.sub_head_employee_id = emp.id
+            if pos is None and explicit_boss_id is None:
+                boss = default_manager_id(db, dept, exclude_employee_id=emp.id)
+                if boss is not None:
+                    set_manager(db, _System(inv.created_by), emp.id, boss, request, audit_it=False)
     elif role.code in MANAGEMENT_ROLES:
         mgmt = db.scalar(select(Department).where(Department.code == MGMT_CODE))
         if mgmt is not None:
             emp.department_id = mgmt.id
-        emp.job_title, emp.status = MANAGEMENT_ROLES[role.code], "active"
+        # Preserve custom post_name such as "COO" instead of overwriting it with generic "Manager"
+        if not getattr(inv, "post_name", None):
+            emp.job_title = (pos.title if pos else None) or MANAGEMENT_ROLES[role.code]
+        emp.status = "active"
         db.flush()
-        boss = None
-        for code in BOSS_ROLES.get(role.code, []):
-            boss = db.scalar(
-                select(Employee.id).join(UserRole, UserRole.user_id == Employee.user_id).join(Role, Role.id == UserRole.role_id)
-                .where(Role.code == code, Employee.status == "active", Employee.id != emp.id).order_by(Employee.id).limit(1)
-            )  # fmt: skip
+        if pos is None and explicit_boss_id is None:
+            boss = None
+            for code in BOSS_ROLES.get(role.code, []):
+                boss = db.scalar(
+                    select(Employee.id).join(UserRole, UserRole.user_id == Employee.user_id).join(Role, Role.id == UserRole.role_id)
+                    .where(Role.code == code, Employee.status == "active", Employee.id != emp.id).order_by(Employee.id).limit(1)
+                )  # fmt: skip
+                if boss is not None:
+                    break
             if boss is not None:
-                break
-        if boss is not None:
-            set_manager(db, _System(inv.created_by), emp.id, boss, request, audit_it=False)  # type: ignore[arg-type]
+                set_manager(db, _System(inv.created_by), emp.id, boss, request, audit_it=False)  # type: ignore[arg-type]
+
+    # Bind planned OrgPosition & wire reporting chain (plus any already-joined subordinates under this slot)
+    if pos is not None:
+        from app.modules.org.positions import resolve_boss_employee_id, sync_assigned_position
+
+        pos.assigned_employee_id = emp.id
+        db.flush()
+        if explicit_boss_id is not None and explicit_boss_id != emp.id:
+            set_manager(db, _System(inv.created_by), emp.id, explicit_boss_id, request, audit_it=False)  # type: ignore[arg-type]
+        sync_assigned_position(db, pos, emp.id, inv.created_by, request)
+        # Fallback if position had no parent yet and still has no manager
+        if resolve_boss_employee_id(db, pos, exclude_emp_id=emp.id) is None and explicit_boss_id is None:
+            if dept_id:
+                dept = db.get(Department, dept_id)
+                if dept and dept.is_active:
+                    fb = default_manager_id(db, dept, exclude_employee_id=emp.id)
+                    if fb is not None:
+                        set_manager(db, _System(inv.created_by), emp.id, fb, request, audit_it=False)  # type: ignore[arg-type]
+            elif role.code in MANAGEMENT_ROLES:
+                for code in BOSS_ROLES.get(role.code, []):
+                    fb = db.scalar(
+                        select(Employee.id).join(UserRole, UserRole.user_id == Employee.user_id).join(Role, Role.id == UserRole.role_id)
+                        .where(Role.code == code, Employee.status == "active", Employee.id != emp.id).order_by(Employee.id).limit(1)
+                    )  # fmt: skip
+                    if fb is not None:
+                        set_manager(db, _System(inv.created_by), emp.id, fb, request, audit_it=False)  # type: ignore[arg-type]
+                        break
+    elif explicit_boss_id is not None and explicit_boss_id != emp.id:
+        set_manager(db, _System(inv.created_by), emp.id, explicit_boss_id, request, audit_it=False)  # type: ignore[arg-type]
     db.flush()
     audit.log(db, user.id, "ROLE_INVITE_CLAIMED", "role_invite", inv.id, after={"email": inv.email, "role": role.code, "company_id": cid, "department_id": dept_id}, request=request)

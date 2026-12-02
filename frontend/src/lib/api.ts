@@ -20,6 +20,15 @@ const ORIGIN = import.meta.env.DEV ? "" : (runtimeBase ?? (import.meta.env.VITE_
 const BASE = `${ORIGIN}/api/v1`;
 /** Shown on the sign-in page so anyone can see which build is running and where it talks to. */
 export const BUILD_LABEL = `Build ${__BUILD_ID__} · API ${ORIGIN ? ORIGIN.replace(/^https?:\/\//, "") : "same address"}`;
+
+/** Resolve relative `/api/...` asset URLs against the configured API origin so deployed cross-origin builds load images cleanly. */
+export function resolveApiAssetUrl(url?: string | null): string | null {
+  const trimmed = url?.trim();
+  if (!trimmed) return null;
+  if (/^(https?:|data:|blob:)/i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith("/api/")) return `${ORIGIN}${trimmed}`;
+  return trimmed;
+}
 let accessToken: string | null = null;
 let refreshing: Promise<boolean> | null = null;
 let onSessionLost: (() => void) | null = null;
@@ -50,19 +59,66 @@ export const setSessionLostHandler = (fn: () => void) => {
   onSessionLost = fn;
 };
 
+function httpFallbackMessage(status: number, fallback: string): string {
+  switch (status) {
+    case 401:
+      return "Your session has expired or credentials are invalid. Please sign in again.";
+    case 403:
+      return "You do not have permission to perform this action.";
+    case 404:
+      return "The requested item could not be found.";
+    case 409:
+      return "This action conflicts with existing data. Please refresh and try again.";
+    case 413:
+      return "The uploaded file is too large. Please choose a smaller file.";
+    case 415:
+      return "Unsupported file format. Please choose a supported file type.";
+    case 429:
+      return "Too many attempts. Please wait a short moment and try again.";
+    case 500:
+      return "Something went wrong on the server. Please try again in a moment.";
+    case 502:
+    case 503:
+    case 504:
+      return "The server is temporarily unavailable or restarting. Please try again in a few seconds.";
+    default:
+      return fallback || "Something went wrong. Please try again.";
+  }
+}
+
 async function parse(res: Response) {
   if (res.status === 204) return undefined;
   const text = await res.text();
-  let data: { code?: string; message?: string; details?: Record<string, unknown> } | undefined;
+  let data:
+    | {
+        code?: string;
+        message?: string;
+        detail?: unknown;
+        details?: Record<string, unknown>;
+      }
+    | undefined;
   try {
     data = text ? JSON.parse(text) : undefined;
   } catch {
-    // A web page (or nothing useful) came back instead of the API's JSON: the API address is wrong or the API is down.
-    if (res.status === 500) throw new ApiError(500, "SERVER_ERROR", "The server hit an error (500). If you just updated the app, ask your administrator to run the database upgrade (alembic upgrade head).");
-    throw new ApiError(res.status || 502, "BAD_RESPONSE", "Cannot reach the API server. Check the API address in config.js or try again in a moment.");
+    throw new ApiError(res.status || 502, "BAD_RESPONSE", httpFallbackMessage(res.status, res.statusText));
   }
   if (!res.ok) {
-    throw new ApiError(res.status, data?.code ?? "ERROR", data?.message ?? res.statusText, data?.details ?? {});
+    const errs = Array.isArray(data?.details?.errors)
+      ? (data.details!.errors as { field?: string; loc?: unknown[]; msg?: string }[])
+      : [];
+    let msg = data?.message;
+    if ((!msg || msg === "Invalid request") && errs.length > 0) {
+      msg = errs
+        .slice(0, 3)
+        .map((e) => {
+          const f = e.field || (Array.isArray(e.loc) ? e.loc.filter((x) => x !== "body").join(" ") : "");
+          return f && f !== "Input" ? `${f}: ${e.msg}` : String(e.msg ?? "Invalid value");
+        })
+        .join("; ");
+    }
+    if (!msg && typeof data?.detail === "string") msg = data.detail;
+    if (!msg) msg = httpFallbackMessage(res.status, res.statusText);
+    throw new ApiError(res.status, data?.code ?? "ERROR", msg, data?.details ?? {});
   }
   return data;
 }
@@ -94,9 +150,16 @@ export function refreshSession(): Promise<boolean> {
   return refreshing;
 }
 
-/** fetch with the bearer token; on 401 refresh once and retry (used for uploads/downloads). */
-async function authedFetch(url: string, init: RequestInit = {}): Promise<Response> {
-  const send = () => fetch(url, { ...init, credentials: "include", headers: { ...(init.headers ?? {}), ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}) } });
+export async function authedFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const send = () =>
+    fetch(url, {
+      ...init,
+      credentials: "include",
+      headers: {
+        ...(init.headers ?? {}),
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+      },
+    });
   let res = await send();
   if (res.status === 401 && (await refreshSession())) res = await send();
   return res;
@@ -106,6 +169,16 @@ export async function apiUpload<T = unknown>(path: string, file: File): Promise<
   const form = new FormData();
   form.append("file", file);
   return parse(await authedFetch(BASE + path, { method: "POST", body: form })) as Promise<T>;
+}
+
+export async function apiUploadForm<T = unknown>(path: string, form: FormData): Promise<T> {
+  return parse(await authedFetch(BASE + path, { method: "POST", body: form })) as Promise<T>;
+}
+
+export async function apiFetchBlobUrl(path: string): Promise<string> {
+  const res = await authedFetch(BASE + path);
+  if (!res.ok) await parse(res);
+  return URL.createObjectURL(await res.blob());
 }
 
 /** Downloads a protected file (needs the Authorization header, so a plain link cannot be used). */

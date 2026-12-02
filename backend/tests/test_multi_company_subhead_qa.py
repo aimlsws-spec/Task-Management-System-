@@ -76,13 +76,19 @@ def test_department_sub_head_and_rank_hierarchy(client, as_user, seeded):
     assert t["id"] > 0
     assert t["assignee"]["id"] == fe_id
 
-    # 3. SubHead (rank 40) cannot assign upward to Head (rank 50)
+    # 3. SubHead can assign to peer Department Head (cross-leader collaboration), while Founder remains off-limits (403)
     r = client.post(f"{API}/tasks", headers=as_user("frontend"), json={
-        "title": "Upward task", "description": "Attempting to assign up",
+        "title": "SubHead to Head peer task", "description": "Peer head assignment",
         "assignee_id": dev_id, "priority": "medium",
         "due_date": str(date.today() + timedelta(days=5)),
     })
-    assert r.status_code == 403
+    assert r.status_code == 201
+    r_owner = client.post(f"{API}/tasks", headers=as_user("frontend"), json={
+        "title": "To Founder", "description": "Cannot assign to Founder",
+        "assignee_id": eid(seeded, "EMP-0001"), "priority": "medium",
+        "due_date": str(date.today() + timedelta(days=5)),
+    })
+    assert r_owner.status_code in (403, 404)
 
 
 def test_multiple_qa_members_shared_testing_status(client, as_user, seeded):

@@ -24,9 +24,10 @@ r("TASK_CREATED", "ROLE:ceo", cond={"assigner_role": ["owner"]})
 r("TASK_CREATED", "ROLE:ceo", IN, enabled=False, cond={"assigner_role": ["manager", "department_head"]})  # configurable
 r("TASK_CREATED", "ROLE:owner", IN, enabled=False, cond={"assigner_role": ["manager", "department_head", "ceo"]})  # configurable
 r("TASK_CREATED", "ACTOR", IN, enabled=False)  # optional confirmation to the assigner
-# Head -> Head: everyone is in the loop (the Manager above both, the CEO and the Owner)
-_PEER = {"assigner_role": ["department_head"], "assignee_role": ["department_head"]}
+# Heads/Sub-Heads/CEO assigning among each other: keep CEO, COO (manager), and Founder informed
+_PEER = {"assigner_role": ["ceo", "department_head", "sub_head"], "assignee_role": ["ceo", "department_head", "sub_head"]}
 r("TASK_CREATED", "ROLE:ceo", cond=_PEER)
+r("TASK_CREATED", "ROLE:manager", IN, cond=_PEER)
 r("TASK_CREATED", "ROLE:owner", IN, cond=_PEER)
 # --- projects (ADR 003): the head is in the loop; work waits for the head, then for CEO/Owner
 r("PROJECT_HEAD_NAMED", "TARGET_USER", mandatory=True)
@@ -34,6 +35,13 @@ r("PROJECT_MEMBER_ADDED", "TARGET_USER", BOTH)
 # a new project: the CEO and Owner are told (the people on it each get their own mail with the deadline: head named, QA named, added)
 r("PROJECT_CREATED", "ROLE:ceo", BOTH)
 r("PROJECT_CREATED", "ROLE:owner", BOTH)
+r("PROJECT_DEADLINE_NEEDED", "TARGET_USERS", BOTH, mandatory=True, urgent=True)
+r("PROJECT_DEADLINE_SET", "ROLE:ceo", BOTH)
+r("PROJECT_DEADLINE_SET", "ROLE:owner", BOTH)
+r("TASK_DEADLINE_NEEDED", "TARGET_USERS", BOTH, mandatory=True, urgent=True)
+r("TASK_DEADLINE_SET", "ASSIGNER", BOTH)
+r("TASK_DEADLINE_SET", "ROLE:ceo", BOTH)
+r("TASK_DEADLINE_SET", "ROLE:owner", BOTH)
 # project deadline: the people on the project the day before, on the day, 3 hours before EOD, and after
 for ev in ("PROJECT_DEADLINE_TOMORROW", "PROJECT_DEADLINE_TODAY", "PROJECT_DEADLINE_3H", "PROJECT_OVERDUE"):
     r(ev, "PROJECT_PEOPLE", BOTH, mandatory=True, urgent=ev != "PROJECT_DEADLINE_TOMORROW")
@@ -73,6 +81,9 @@ r("TASK_REASSIGNED", "ASSIGNEE", mandatory=True)
 r("TASK_REASSIGNED", "PREVIOUS_ASSIGNEE", IN, mandatory=True)
 r("TASK_REASSIGNED", "DIRECT_MANAGER", IN)
 r("TASK_REASSIGNED", "DEPARTMENT_HEAD", IN)
+r("TASK_REASSIGNED", "ROLE:manager", IN)
+r("TASK_REASSIGNED", "ROLE:ceo", IN)
+r("TASK_REASSIGNED", "ROLE:owner", IN)
 r("TASK_ACKNOWLEDGED", "ASSIGNER", IN)
 r("TASK_ACKNOWLEDGED", "DIRECT_MANAGER", IN)
 r("TASK_ACKNOWLEDGED", "ROLE:ceo", IN, enabled=False)
@@ -106,16 +117,17 @@ r("TASK_REVERTED", "ASSIGNER", IN)
 r("TASK_CANCELLED", "ASSIGNEE", mandatory=True, urgent=True)
 r("TASK_CANCELLED", "DIRECT_MANAGER", IN)
 r("TASK_CANCELLED", "ASSIGNER", IN)
-# --- deadlines and delays: everyone above is told
-for sel in ("ASSIGNEE", "DIRECT_MANAGER", "DEPARTMENT_HEAD", "ROLE:ceo", "ROLE:owner"):
-    r("TASK_DEADLINE_CHANGED", sel, mandatory=True, urgent=True)
-# A delay reason goes to the employee's Department Head and Manager FIRST. CEO / Owner only hear about it once the line
+# --- deadlines and delays: everyone in loop + CEO + Founder is told when a new deadline is assigned
+for sel in ("ASSIGNEE", "ASSIGNER", "TASK_LOOP", "MANAGER_CHAIN", "DEPARTMENT_HEAD", "DEPARTMENT_SUBHEAD", "TASK_QA", "ROLE:ceo", "ROLE:owner"):
+    r("TASK_DEADLINE_CHANGED", sel, BOTH, mandatory=True, urgent=True)
+# A delay reason goes to the employee's Department Head, SubHead, and Manager FIRST. CEO / Owner only hear about it once the line
 # has approved it (DELAY_RELEASED), never on submission.
 r("DELAY_EXPLANATION_SUBMITTED", "ACTOR", IN)
-for sel in ("DIRECT_MANAGER", "DEPARTMENT_HEAD", "ANCESTOR_ROLE:manager"):
+for sel in ("DIRECT_MANAGER", "DEPARTMENT_HEAD", "DEPARTMENT_SUBHEAD", "ANCESTOR_ROLE:manager"):
     r("DELAY_EXPLANATION_SUBMITTED", sel, BOTH)
 r("DELAY_RELEASED", "ROLE:ceo", BOTH)
 r("DELAY_RELEASED", "ROLE:owner", BOTH)
+r("DELAY_RELEASED", "TASK_LOOP", BOTH)
 r("DELAY_RELEASED", "ASSIGNER", IN)
 r("EXTENSION_REQUESTED", "DIRECT_MANAGER")
 r("EXTENSION_REQUESTED", "DEPARTMENT_HEAD")
@@ -208,8 +220,8 @@ REMINDERS = [
 ]
 
 
-RULES_VERSION = 7  # 7: join requests sent to Owner and specific Company CEO
-REWRITTEN = {"DELAY_EXPLANATION_SUBMITTED", "PROJECT_MEMBER_ADDED"}  # rule sets replaced wholesale when upgrading an older database
+RULES_VERSION = 9  # 9: notify CEO/COO/Founder on peer leader assignments & task transfers
+REWRITTEN = {"DELAY_EXPLANATION_SUBMITTED", "PROJECT_MEMBER_ADDED", "TASK_DEADLINE_CHANGED", "DELAY_RELEASED", "TASK_CREATED", "TASK_REASSIGNED"}  # rule sets replaced wholesale when upgrading an older database
 
 
 def _upgrade_existing(db: Session) -> None:

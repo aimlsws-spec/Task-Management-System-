@@ -92,6 +92,8 @@ def tick(db: Session, now: datetime | None = None, scan: bool = True) -> dict:
     if scan:
         result["reminders"] = _step(db, "reminder_scan", lambda: reminders.scan(db, now))
         result["project_deadlines"] = _step(db, "project_deadlines", lambda: project_deadlines(db, now))
+        from app.modules.reminders import service as rem_svc
+        result["department_reminders"] = _step(db, "department_reminders", lambda: rem_svc.scan_department_reminders(db, now))
         if get_settings().time_tracking:  # the forgotten-timer guard and its alerts only exist with time tracking
             result["timer_guard"] = _step(db, "timer_guard", lambda: guard.run_guard(db, now))
             result["unconfirmed_alerts"] = _step(db, "unconfirmed_alert", lambda: _alert_unconfirmed(db, now))

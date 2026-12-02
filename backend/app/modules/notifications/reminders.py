@@ -41,7 +41,7 @@ def scan(db: Session, now: datetime | None = None) -> dict:
         return fired
     soonest = now + timedelta(minutes=max((r.minutes for r in rules if r.kind == "before"), default=0))
     tasks = db.scalars(
-        select(Task).where(Task.status.notin_(TERMINAL), Task.due_at <= soonest, Task.due_at >= now - timedelta(days=HORIZON_DAYS)).order_by(Task.id)
+        select(Task).where(Task.status.notin_(TERMINAL), Task.due_at.is_not(None), Task.due_at <= soonest, Task.due_at >= now - timedelta(days=HORIZON_DAYS)).order_by(Task.id)
     ).all()
     if not tasks:
         return fired

@@ -206,7 +206,7 @@ def test_only_the_assignee_can_acknowledge(client, as_user, seeded):
 def test_allowed_actions_depend_on_who_asks(client, as_user, seeded):
     t = make(client, as_user, seeded)
     mgmt = client.get(f"{API}/tasks/{t['id']}", headers=as_user("owner")).json()["allowed_actions"]
-    assert set(mgmt) == {"edit", "change_priority", "cancel", "change_deadline"}
+    assert set(mgmt) == {"edit", "change_priority", "cancel", "change_deadline", "delete"}
     assert "reassign" not in mgmt  # Owners do not transfer tasks
     devhead_acts = client.get(f"{API}/tasks/{t['id']}", headers=as_user("devhead")).json()["allowed_actions"]
     assert "reassign" in devhead_acts  # Department Head can transfer tasks
@@ -226,7 +226,7 @@ def test_cancel_requires_reason_and_closes_the_task(client, as_user, seeded):
     assert client.post(f"{API}/tasks/{t['id']}/cancel", headers=h, json={"reason": "again please"}).status_code == 409
     assert client.post(f"{API}/tasks/{t['id']}/acknowledge", headers=as_user("abc")).status_code == 409
     assert client.patch(f"{API}/tasks/{t['id']}", headers=h, json={"title": "Edited after cancel"}).status_code == 409
-    assert client.get(f"{API}/tasks/{t['id']}", headers=h).json()["allowed_actions"] == []
+    assert client.get(f"{API}/tasks/{t['id']}", headers=h).json()["allowed_actions"] == ["delete"]
 
 
 def test_reassign_moves_the_task_and_keeps_history(client, as_user, seeded):
@@ -312,7 +312,7 @@ def test_workload_is_scoped_for_manager_and_heads(client, as_user, seeded):
     m = {r["full_name"] for r in client.get(f"{API}/workload", headers=as_user("manager")).json()}
     assert "Demo Owner" not in m and "Demo CEO" not in m and "ABC" in m and "Developers Head" in m
     d = {r["full_name"] for r in client.get(f"{API}/workload", headers=as_user("devhead")).json()}
-    assert d == {"Developers Head", "ABC", "Frontend Dev", "HR Head", "Marketing Head"}  # own department + the other heads (peer assignment)
+    assert d == {"ABC", "Frontend Dev", "HR Head", "Marketing Head", "Demo CEO"}  # own team + peer Heads/SubHeads/CEO (excluding self)
     assert client.get(f"{API}/workload", headers=as_user("abc")).status_code == 403
     assert client.get(f"{API}/workload", headers=as_user("admin")).status_code == 403
 

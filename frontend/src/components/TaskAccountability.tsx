@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState, type ReactNode } from "react";
 import { Badge, Button, Card, ErrorNote, Field, Input, Select } from "@/components/ui";
+import { DeadlineMissModal } from "@/components/DeadlineMissModal";
 import { DECISION_LABEL, EscalationBadge, fmtDateTime, fmtDay, WHY, type ExtensionReq, type Task } from "@/components/task-ui";
 import { api } from "@/lib/api";
 
@@ -84,14 +85,38 @@ export function DeadlineCard({ t, tz, onChange, onRequest, canChange, canRequest
   t: Task; tz?: string; onChange: () => void; onRequest: () => void; canChange: boolean; canRequest: boolean; canDecide: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [missOpen, setMissOpen] = useState(false);
   const dl = t.deadline!;
   const pending = dl.requests.filter((r) => r.status === "pending");
+  const missedCount = dl.assignee_missed_count ?? 0;
   return (
     <Card className="p-4 text-sm">
-      <h2 className="text-sm font-semibold">Deadline</h2>
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold">Deadline</h2>
+        <button
+          type="button"
+          onClick={() => setMissOpen(true)}
+          title="View employee's deadline miss history"
+          className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+            missedCount > 0
+              ? "border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
+              : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+          }`}
+        >
+          Missed ×{missedCount}
+        </button>
+      </div>
       <dl className="mt-3 space-y-3">
-        <div><dt className="text-xs text-slate-500">Current deadline</dt><dd className={t.is_overdue ? "font-semibold text-red-600" : "font-medium"}>{fmtDay(dl.due_at, tz)}</dd></div>
-        <div><dt className="text-xs text-slate-500">Original deadline</dt><dd>{fmtDay(dl.original_due_at, tz)}</dd></div>
+        <div>
+          <dt className="text-xs text-slate-500">Current deadline</dt>
+          <dd className={!dl.due_at ? "font-semibold text-amber-700" : t.is_overdue ? "font-semibold text-red-600" : "font-medium"}>
+            {dl.due_at ? fmtDay(dl.due_at, tz) : "Awaiting Head deadline"}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-xs text-slate-500">Original deadline</dt>
+          <dd>{dl.original_due_at ? fmtDay(dl.original_due_at, tz) : "Not set yet"}</dd>
+        </div>
         <div className="flex justify-between"><dt className="text-slate-500">Extensions</dt><dd className={dl.extension_count >= 3 ? "font-semibold text-orange-600" : ""}>{dl.extension_count}</dd></div>
         {t.completed_at && <div><dt className="text-xs text-slate-500">Completed</dt><dd>{fmtDateTime(t.completed_at, tz)}</dd></div>}
       </dl>
@@ -104,13 +129,24 @@ export function DeadlineCard({ t, tz, onChange, onRequest, canChange, canRequest
         <ol className="mt-3 space-y-3 border-l border-slate-200 pl-3">
           {dl.history.map((h) => (
             <li key={h.version} className="text-xs">
-              <div className="font-medium">{h.type === "initial" ? "Set at creation" : h.type === "extension" ? "Extended" : "Shortened"}: {fmtDay(h.new_due_at, tz)}</div>
+              <div className="font-medium">
+                {h.type === "initial" ? "Set at creation" : h.type === "extension" ? "Extended" : "Shortened"}: {fmtDay(h.new_due_at, tz)}
+                {h.was_overdue && <span className="ml-1.5 rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-semibold text-red-700">After Overdue</span>}
+              </div>
               {h.previous_due_at && <div className="text-slate-500">from {fmtDay(h.previous_due_at, tz)}</div>}
               {h.reason && h.type !== "initial" && <div className="text-slate-600">“{h.reason}”</div>}
+              {h.delay_reason && h.delay_reason !== h.reason && <div className="text-slate-600">Delay reason: “{h.delay_reason}”</div>}
               <div className="text-slate-400">{h.changed_by} · {fmtDay(h.at, tz)}</div>
             </li>
           ))}
         </ol>
+      )}
+      {missOpen && (
+        <DeadlineMissModal
+          employeeId={t.assignee.id}
+          tz={tz}
+          onClose={() => setMissOpen(false)}
+        />
       )}
       {dl.requests.length > 0 && (
         <div className="mt-4 space-y-2 border-t border-slate-100 pt-3">
@@ -197,7 +233,7 @@ export function DelaySection({ t, tz, canReview, onReview }: { t: Task; tz?: str
         <h2 className="text-sm font-semibold">Delay explanations</h2>
         {canReview && <Button className="py-1" onClick={onReview}>Decide on the latest</Button>}
       </div>
-      <p className="text-xs text-slate-500">Every explanation is kept: they cannot be edited or deleted. A reason goes to the Department Head / Manager first; the CEO and Owner see it only after it is approved.</p>
+      <p className="text-xs text-slate-500">Every explanation is kept: they cannot be edited or deleted. A reason goes to the Department Head / Manager first; the CEO and Founder see it only after it is approved.</p>
       <ul className="mt-3 space-y-3 text-sm">
         {items.map((e) => (
           <li key={e.id} className="rounded-lg border border-slate-200 p-3">
@@ -213,6 +249,11 @@ export function DelaySection({ t, tz, canReview, onReview }: { t: Task; tz?: str
               <div className="sm:col-span-2"><dt className="inline text-slate-400">Remaining: </dt><dd className="inline">{e.remaining_work}</dd></div>
               {e.blockers && <div className="sm:col-span-2"><dt className="inline text-slate-400">Blockers: </dt><dd className="inline">{e.blockers}</dd></div>}
             </dl>
+            {e.new_due_at && (
+              <p className="mt-2 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-900">
+                New deadline assigned: <b>{fmtDay(e.new_due_at, tz)}</b>{e.approved_by ? ` · by ${e.approved_by}` : ""}
+              </p>
+            )}
             {e.reviews.map((r, i) => (
               <p key={i} className="mt-2 rounded bg-slate-50 px-2 py-1 text-xs"><b>{DECISION_LABEL[r.decision] ?? r.decision}</b> by {r.by}{r.comment ? `: ${r.comment}` : ""} <span className="text-slate-400">· {fmtDay(r.at, tz)}</span></p>
             ))}
@@ -223,27 +264,29 @@ export function DelaySection({ t, tz, canReview, onReview }: { t: Task; tz?: str
   );
 }
 
-export function ReviewDelayPanel({ onSave, onClose }: { onSave: (b: Record<string, unknown>) => void; onClose: () => void }) {
-  const [decision, setDecision] = useState("accepted");
+export function ReviewDelayPanel({ suggestedDate, onSave, onClose }: { suggestedDate?: string; onSave: (b: Record<string, unknown>) => void; onClose: () => void }) {
+  const minDate = todayStr();
+  const initialDate = suggestedDate && suggestedDate >= minDate ? suggestedDate : "";
+  const [decision, setDecision] = useState("revised_deadline_approved");
   const [comment, setComment] = useState("");
-  const [date, setDate] = useState("");
+  const [date, setDate] = useState(initialDate);
   const needsComment = decision === "clarification_requested" || decision === "rejected";
   return (
-    <Panel title="Decide on the explanation">
-      <p className="mb-3 text-xs text-slate-500">Accepting an explanation does not complete the task; it stays open until the work is done.</p>
+    <Panel title="Approve Delay & Assign New Deadline">
+      <p className="mb-3 text-xs text-slate-500">Approving with a new deadline notifies the employee, all heads/managers in the loop, CEO, and Founder via email and in-app alert. The task stays open until completed.</p>
       <form onSubmit={(e) => { e.preventDefault(); onSave({ decision, comment: comment || null, due_date: decision === "revised_deadline_approved" ? date : null }); }} className="grid gap-3 sm:grid-cols-2">
         <Field label="Decision">
           <Select value={decision} onChange={(e) => setDecision(e.target.value)}>
-            <option value="accepted">Accept the explanation</option>
+            <option value="revised_deadline_approved">Approve reason & assign new deadline</option>
+            <option value="accepted">Accept explanation (keep current deadline)</option>
             <option value="clarification_requested">Ask for more information</option>
             <option value="rejected">Do not accept</option>
-            <option value="revised_deadline_approved">Approve a revised deadline</option>
             <option value="escalated">Escalate</option>
           </Select>
         </Field>
-        {decision === "revised_deadline_approved" && <Field label="Revised deadline"><Input required type="date" min={todayStr()} value={date} onChange={(e) => setDate(e.target.value)} /></Field>}
+        {decision === "revised_deadline_approved" && <Field label="New deadline date"><Input required type="date" min={minDate} value={date} onChange={(e) => setDate(e.target.value)} /></Field>}
         <div className="sm:col-span-2"><Field label={needsComment ? "What do you need from the employee? (required)" : "Comment (optional)"}><Input required={needsComment} value={comment} onChange={(e) => setComment(e.target.value)} /></Field></div>
-        <Buttons cta="Record decision" danger={decision === "rejected"} onClose={onClose} />
+        <Buttons cta={decision === "revised_deadline_approved" ? "Approve & Assign Deadline" : "Record decision"} danger={decision === "rejected"} onClose={onClose} />
       </form>
     </Panel>
   );

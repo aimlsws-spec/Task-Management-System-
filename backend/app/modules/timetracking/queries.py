@@ -1,6 +1,6 @@
 """Session math shared by tasks, workload and the timer. Pure reads; the server clock is the only time source."""
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -8,6 +8,12 @@ from sqlalchemy.orm import Session
 from app.modules.audit.settings_service import get_setting
 from app.modules.timetracking.models import TimeLog
 from app.modules.workcal import service as cal
+
+
+def work_date_for(db: Session, log: TimeLog) -> date:
+    if log.work_date is not None:
+        return log.work_date
+    return cal.utc_to_local(db, log.started_at).date()
 
 
 def cap_for(db: Session, log: TimeLog) -> datetime:
@@ -53,7 +59,8 @@ def active_seconds_map(db: Session, task_ids: list[int], now: datetime) -> dict[
     ):
         out[tid] = int(total)
     for log in db.scalars(select(TimeLog).where(TimeLog.task_id.in_(task_ids), TimeLog.ended_at.is_(None), TimeLog.status == "approved")):
-        out[log.task_id] += seconds(db, log, now)
+        if log.task_id is not None:
+            out[log.task_id] += seconds(db, log, now)
     return out
 
 

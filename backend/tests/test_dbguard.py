@@ -29,3 +29,41 @@ def test_an_unexpected_error_is_json_and_readable_cross_origin(client, monkeypat
     r = client.post("/api/v1/auth/login", json={"email": "owner@demo.example.com", "password": "x"}, headers=ORIGIN)
     assert r.status_code == 500 and r.json()["code"] in ("INTERNAL_ERROR", "INTERNAL") and r.json().get("request_id")
     assert r.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+
+def test_healthz_returns_live_runtime_and_schema_details(client, monkeypatch):
+    h = client.get("/healthz")
+    assert h.status_code == 200
+    body = h.json()
+    assert body["status"] == "ok"
+    assert body["database"] == "ok"
+    assert body["db_connected"] is True
+    assert isinstance(body["db_latency_ms"], (int, float))
+    assert body["schema"]["up_to_date"] is True
+    assert body["schema"]["expected_revision"] is not None
+    assert body["schema"]["current_revision"] == body["schema"]["expected_revision"]
+    assert isinstance(body["uptime_seconds"], (int, float))
+    assert body["checked_at"].endswith("Z")
+
+    # Outdated DB reports status=degraded, database=outdated with real message
+    monkeypatch.setattr(dbguard, "check", lambda: (False, "Schema behind"))
+    h_deg = client.get("/healthz")
+    assert h_deg.status_code == 200
+    assert h_deg.json()["status"] == "degraded"
+    assert h_deg.json()["database"] == "outdated"
+    assert h_deg.json()["message"] == "Schema behind"
+
+    # Unreachable DB reports HTTP 503 + status=error + database=error (never cached 'ok')
+    from app.core import db as core_db
+
+    def fail_session():
+        raise RuntimeError("MySQL connection refused")
+
+    monkeypatch.setattr(core_db, "SessionLocal", fail_session)
+    h_err = client.get("/healthz")
+    assert h_err.status_code == 503
+    err_body = h_err.json()
+    assert err_body["status"] == "error"
+    assert err_body["database"] == "error"
+    assert err_body["db_connected"] is False
+    assert "MySQL connection refused" in err_body["message"]

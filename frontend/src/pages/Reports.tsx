@@ -29,7 +29,7 @@ export function ReportsPage() {
     <>
       <PageHeader title="Reports" subtitle="Everything here is limited to the people you are responsible for." />
       <Card className="p-4">
-        <div className="grid gap-3 sm:grid-cols-5">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
           <Field label="Report">
             <Select value={name} onChange={(e) => setName(e.target.value)}>{cat.data?.map((r) => <option key={r.name} value={r.name}>{r.title}</option>)}</Select>
           </Field>
@@ -41,7 +41,7 @@ export function ReportsPage() {
               {PRIORITY_OPTIONS.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
             </Select>
           </Field>
-          <div className="flex items-end gap-2">
+          <div className="flex flex-wrap items-end gap-2 sm:col-span-2 lg:col-span-1">
             <Button variant="outline" onClick={() => dl("csv")}><Download size={14} aria-hidden /> CSV</Button>
             <Button variant="outline" onClick={() => dl("xlsx")}><Download size={14} aria-hidden /> Excel</Button>
           </div>

@@ -52,6 +52,7 @@ MATRIX = [
     ("POST", "/tasks", {"bad": 1}, ASSIGNERS),
     ("GET", "/tasks/999999", None, WORK),
     ("PATCH", "/tasks/999999", {"title": "abc"}, WORK),
+    ("DELETE", "/tasks/999999", None, LEADERSHIP),
     ("POST", "/tasks/999999/reassign", {"assignee_id": 1}, WORK),
     ("POST", "/tasks/999999/priority", {"priority": "low"}, WORK),
     ("POST", "/tasks/999999/cancel", {"reason": "abcdef"}, WORK),
@@ -61,11 +62,11 @@ MATRIX = [
     ("GET", "/workload", None, ASSIGNERS),
     ("GET", "/projects", None, ALL),
     ("POST", "/projects", {"bad": 1}, ASSIGNERS),
-    ("PATCH", "/projects/999999", {"name": "abc"}, LEADERSHIP),
+    ("PATCH", "/projects/999999", {"name": "abc"}, ASSIGNERS),
+    ("DELETE", "/projects/999999", None, LEADERSHIP),
     ("GET", "/task-meta", None, ALL),
-    # --- projects (ADR 003): create/edit by project.manage; only Owner and CEO sign a project off
+    # --- projects (ADR 003): create/edit by project.manage (creator or leadership); delete by Owner and CEO
     ("GET", "/projects/999999", None, ALL),
-    ("PATCH", "/projects/999999", {"name": "abc"}, LEADERSHIP),
     ("POST", "/projects/999999/points", {"title": "abc"}, ASSIGNERS),
     ("PATCH", "/projects/999999/points/1", {"title": "abc"}, LEADERSHIP),
     ("DELETE", "/projects/999999/points/1", None, LEADERSHIP),

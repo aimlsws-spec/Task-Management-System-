@@ -87,12 +87,12 @@ def dashboard(db: Session, p: Principal) -> dict:
     by_status = {s: 0 for s in STATUSES}
     for t in tasks:
         by_status[t.status] += 1
-    overdue_t = [t for t in open_t if t.due_at < late_cutoff(now)]
-    soon = [t for t in open_t if now <= t.due_at < now + timedelta(days=7)]
+    overdue_t = [t for t in open_t if t.due_at is not None and t.due_at < late_cutoff(now)]
+    soon = [t for t in open_t if t.due_at is not None and now <= t.due_at < now + timedelta(days=7)]
     week_ago = now - timedelta(days=7)
     done_week = [t for t in tasks if t.status == "completed" and t.completed_at and t.completed_at >= week_ago]
     finished = [t for t in tasks if t.status == "completed" and t.completed_at]
-    on_time_t = [t for t in finished if t.completed_at <= t.due_at]
+    on_time_t = [t for t in finished if t.due_at is not None and t.completed_at <= t.due_at]
     ids = [t.id for t in tasks]
     open_blockers = db.scalar(select(func.count()).select_from(TaskBlocker).where(TaskBlocker.task_id.in_(ids or [0]), TaskBlocker.status.in_(OPEN_BLOCKER))) or 0
     states = delays.states_for(db, overdue_t, now)
@@ -102,14 +102,14 @@ def dashboard(db: Session, p: Principal) -> dict:
         dt = [t for t in tasks if t.department_id == did]
         do = [t for t in dt if t.status in OPEN_STATUSES]
         df = [t for t in dt if t.status == "completed" and t.completed_at]
-        dept_rows.append({"department_id": did, "department": depts.get(did), "open": len(do), "overdue": sum(1 for t in do if t.due_at < late_cutoff(now)),
-                          "completed": len(df), "on_time_pct": _pct(sum(1 for t in df if t.completed_at <= t.due_at), len(df))})  # fmt: skip
+        dept_rows.append({"department_id": did, "department": depts.get(did), "open": len(do), "overdue": sum(1 for t in do if t.due_at is not None and t.due_at < late_cutoff(now)),
+                          "completed": len(df), "on_time_pct": _pct(sum(1 for t in df if t.due_at is not None and t.completed_at <= t.due_at), len(df))})  # fmt: skip
     people: dict[int, dict] = defaultdict(lambda: {"open": 0, "overdue": 0, "completed": 0})
     for t in tasks:
         row = people[t.assignee_id]
         if t.status in OPEN_STATUSES:
             row["open"] += 1
-            row["overdue"] += 1 if t.due_at < late_cutoff(now) else 0
+            row["overdue"] += 1 if (t.due_at is not None and t.due_at < late_cutoff(now)) else 0
         elif t.status == "completed":
             row["completed"] += 1
     top_overdue = sorted(overdue_t, key=lambda t: (t.priority_rank, t.due_at))[:8]
@@ -149,7 +149,7 @@ def completion(db, p, f):
         r = g[t.assignee_id]
         r["dept"] = t.department_id
         r["completed"] += 1
-        r["on_time" if t.completed_at <= t.due_at else "late"] += 1
+        r["on_time" if (t.due_at is None or t.completed_at <= t.due_at) else "late"] += 1
     rows = [{"employee": emps.get(e), "department": depts.get(v["dept"]), "completed": v["completed"], "on_time": v["on_time"], "late": v["late"],
              "on_time_pct": _pct(v["on_time"], v["completed"])} for e, v in g.items()]  # fmt: skip
     rows.sort(key=lambda r: -r["completed"])
@@ -166,7 +166,7 @@ def on_time(db, p, f):
     emps, depts = _names(db)
     rows = [{"task_no": t.task_no, "title": t.title, "employee": emps.get(t.assignee_id), "department": depts.get(t.department_id), "priority": t.priority,
              "original_due": z(t.original_due_at), "current_due": z(t.due_at), "completed_at": z(t.completed_at), "extensions": t.extension_count,
-             "on_time_vs_current": t.completed_at <= t.due_at, "on_time_vs_original": t.completed_at <= t.original_due_at} for t in tasks]  # fmt: skip
+             "on_time_vs_current": bool(t.due_at is not None and t.completed_at <= t.due_at), "on_time_vs_original": bool(t.original_due_at is not None and t.completed_at <= t.original_due_at)} for t in tasks]  # fmt: skip
     return (ON_TIME_COLS, rows,
             {"tasks": len(rows), "on_time_vs_current_pct": _pct(sum(r["on_time_vs_current"] for r in rows), len(rows)),
              "on_time_vs_original_pct": _pct(sum(r["on_time_vs_original"] for r in rows), len(rows))})  # fmt: skip
@@ -174,7 +174,7 @@ def on_time(db, p, f):
 
 def overdue(db, p, f):
     now = clock.utcnow()
-    tasks = _tasks(db, p, f, Task.status.in_(delays.REQUIRED_STATUSES), Task.due_at < late_cutoff(now))
+    tasks = _tasks(db, p, f, Task.due_at.is_not(None), Task.status.in_(delays.REQUIRED_STATUSES), Task.due_at < late_cutoff(now))
     states = delays.states_for(db, tasks, now)
     emps, depts = _names(db)
     leadership = delays.is_leadership(p)
@@ -257,3 +257,130 @@ def workload(db, p, f):
              "remaining_hours": w["open_remaining_hours"], "capacity_hours_7d": w["capacity_hours_next_7_days"], "load_pct": w["load_pct"], "level": w["level"]} for w in people]  # fmt: skip
     return (["employee", "department", "open_tasks", "overdue", "due_next_7_days", "remaining_hours", "capacity_hours_7d", "load_pct", "level"], rows,
             {"people": len(rows), "overloaded": sum(1 for r in rows if r["level"] == "overloaded")})  # fmt: skip
+
+
+_ACTIVITY_ACTIONS = (
+    "TASK_CREATED",
+    "TASK_REASSIGNED",
+    "TASK_UPDATED",
+    "TASK_DEADLINE_NEEDED",
+    "TASK_DEADLINE_SET",
+    "TASK_DEADLINE_CHANGED",
+    "TASK_SUBMITTED",
+    "TASK_COMPLETED",
+    "TASK_REVERTED",
+    "TASK_CANCELLED",
+    "TASK_DELETED",
+    "BLOCKER_RAISED",
+    "BLOCKER_ASSIGNED",
+    "BLOCKER_RESOLVED",
+    "BLOCKER_ESCALATED",
+    "PROJECT_CREATED",
+    "PROJECT_DEADLINE_NEEDED",
+    "PROJECT_DEADLINE_SET",
+    "PROJECT_COMPLETED",
+)
+
+
+def _format_activity_summary(action: str, before: dict, after: dict, emp_names: dict[int, str]) -> str:
+    emp = lambda eid: emp_names.get(eid) if eid is not None else None  # noqa: E731
+    if action == "TASK_CREATED":
+        who = emp(after.get("assignee_id"))
+        return f"Assigned to {who}" if who else "Task created"
+    if action == "TASK_REASSIGNED":
+        frm = emp(before.get("assignee_id")) or "previous assignee"
+        to = emp(after.get("assignee_id")) or "new assignee"
+        why = after.get("reason")
+        return f"Transferred {frm} -> {to}" + (f" · {why}" if why else "")
+    if action == "BLOCKER_RAISED":
+        return f"Blocker reported: {after.get('title', 'Issue')}"
+    if action == "BLOCKER_ASSIGNED":
+        who = after.get("owner_name") or "someone"
+        return f"Blocker assigned to {who}: {after.get('title', '')}".strip(": ")
+    if action == "BLOCKER_RESOLVED":
+        note = after.get("note")
+        return f"Blocker solved ({after.get('title', '')})" + (f": {note}" if note else "")
+    if action == "BLOCKER_ESCALATED":
+        return f"Blocker escalated to leadership: {after.get('title', '')}".strip(": ")
+    if action == "TASK_DEADLINE_NEEDED":
+        who = emp(after.get("assignee_id"))
+        return f"Awaiting Head deadline ({who})" if who else "Awaiting Head deadline"
+    if action == "TASK_DEADLINE_SET":
+        return f"Head {after.get('set_by', '')} set deadline".strip()
+    if action == "TASK_DEADLINE_CHANGED":
+        return f"Deadline changed: {after.get('reason', '')}".strip(": ")
+    if action == "TASK_COMPLETED":
+        return "Completed"
+    if action == "TASK_SUBMITTED":
+        return "Submitted for review"
+    if action == "TASK_REVERTED":
+        return f"Reverted · {after.get('reason', '')}".strip(" ·")
+    if action == "TASK_CANCELLED":
+        return f"Cancelled · {after.get('reason', '')}".strip(" ·")
+    if action == "TASK_DELETED":
+        return f"Deleted ({before.get('task_no', '')})"
+    if action == "TASK_UPDATED":
+        return "Updated " + ", ".join(k.replace("_", " ") for k in after.keys())
+    if action in ("PROJECT_CREATED", "PROJECT_DEADLINE_NEEDED", "PROJECT_DEADLINE_SET", "PROJECT_COMPLETED"):
+        return action.replace("PROJECT_", "Project ").replace("_", " ").lower()
+    return action.replace("_", " ").lower()
+
+
+def recent_activity(db: Session, p: Principal, limit: int = 25) -> list[dict]:
+    """Company-scoped internal feed of tasks, transfers, blockers, and project milestones for CEO / COO / Founder."""
+    from app.modules.audit.models import ActivityLog
+    from app.modules.auth.models import User
+    from app.modules.tasks.models import Project
+
+    limit = max(1, min(limit, 50))
+    cids = p.company_ids()
+    rows = db.scalars(
+        select(ActivityLog)
+        .where(ActivityLog.action.in_(_ACTIVITY_ACTIONS))
+        .order_by(ActivityLog.id.desc())
+        .limit(limit * 4)
+    ).all()
+
+    task_ids = {r.task_id for r in rows if r.task_id}
+    proj_ids = {int(r.entity_id) for r in rows if r.entity_type == "project" and str(r.entity_id).isdigit()}
+    tasks_map = {t.id: t for t in db.scalars(select(Task).where(Task.id.in_(task_ids)))} if task_ids else {}
+    projs_map = {pr.id: pr for pr in db.scalars(select(Project).where(Project.id.in_(proj_ids)))} if proj_ids else {}
+    emp_names, _ = _names(db)
+    user_emp_names = dict(db.execute(select(Employee.user_id, Employee.full_name)).all())
+    user_emails = dict(db.execute(select(User.id, User.email)).all())
+
+    out: list[dict] = []
+    for r in rows:
+        t = tasks_map.get(r.task_id) if r.task_id else None
+        pr = projs_map.get(int(r.entity_id)) if r.entity_type == "project" and str(r.entity_id).isdigit() else None
+        if cids is not None:
+            comp_id = None
+            if t is not None:
+                comp_id = getattr(t, "company_id", 1)
+            elif pr is not None:
+                comp_id = getattr(pr, "company_id", 1)
+            elif isinstance(r.after_json, dict) and r.after_json.get("company_id") is not None:
+                comp_id = r.after_json.get("company_id")
+            if comp_id is None or comp_id not in cids:
+                continue
+        before = r.before_json if isinstance(r.before_json, dict) else {}
+        after = r.after_json if isinstance(r.after_json, dict) else {}
+        actor = user_emp_names.get(r.actor_user_id) or user_emails.get(r.actor_user_id) or "System"
+        task_no = (t.task_no if t else None) or after.get("task_no") or before.get("task_no")
+        task_title = (t.title if t else None) or after.get("title") or before.get("title")
+        project_name = (pr.name if pr else None) or after.get("project")
+        out.append({
+            "id": r.id,
+            "action": r.action,
+            "actor": actor,
+            "task_id": t.id if t else None,
+            "task_no": task_no,
+            "task_title": task_title,
+            "project_id": pr.id if pr else None,
+            "project_name": project_name,
+            "summary": _format_activity_summary(r.action, before, after, emp_names),
+            "at": z(r.created_at),
+        })
+        if len(out) >= limit:
+            break
+    return out
