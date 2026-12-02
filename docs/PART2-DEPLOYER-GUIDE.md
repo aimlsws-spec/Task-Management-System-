@@ -51,7 +51,8 @@ This **Version 1 Part 2** package contains **only** the new features, schema mig
    - Restart the Python App.
 
 3. **Frontend (`aitms.seawindsolution.com`):**
-   - Upload/extract the contents of `frontend-dist/` into the document root of `aitms.seawindsolution.com`.
+   - Extract **`tms-frontend-dist.zip`** (or the files *inside* `frontend-dist/`) directly into the document root of `aitms.seawindsolution.com` so `index.html`, `.htaccess`, `config.js`, `seawind-logo.png`, and `assets/` sit at the subdomain root.
+   - *(Note: `frontend-src/` only contains changed Part 2 source files for reference/overlay onto Part 1; cPanel does not need Node.js or `npm run build` — use `tms-frontend-dist.zip` directly.)*
    - `config.js` is already set to:
      ```js
      window.__TMS_CONFIG__ = { apiBase: "https://api.aitms.seawindsolution.com" };

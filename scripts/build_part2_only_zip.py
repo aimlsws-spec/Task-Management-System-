@@ -72,6 +72,10 @@ def main() -> None:
     if not (frontend_dist / "index.html").is_file():
         raise RuntimeError("frontend/dist/index.html missing — run `npm run build` in frontend/ first.")
 
+    standalone_fe_zip = ROOT / "tms-frontend-dist.zip"
+    if not standalone_fe_zip.is_file():
+        raise RuntimeError("tms-frontend-dist.zip missing — run scripts/create_deployment_packages.py first.")
+
     with zipfile.ZipFile(OUT_ZIP, "w", zipfile.ZIP_DEFLATED) as zf:
         for full, rel in backend_delta:
             zf.write(full, rel)
@@ -87,6 +91,7 @@ def main() -> None:
                 arc = "frontend-dist/" + str(full.relative_to(frontend_dist)).replace("\\", "/")
                 zf.write(full, arc)
 
+        zf.write(standalone_fe_zip, "tms-frontend-dist.zip")
         zf.write(ROOT / "tms_db_dump.sql", "tms_db_dump.sql")
         zf.write(ROOT / "docs" / "DEPLOYMENT-TECHNICAL-REFERENCE-PART2.md", "DEPLOYMENT-TECHNICAL-REFERENCE-PART2.md")
         zf.write(ROOT / "docs" / "PART2-DEPLOYER-GUIDE.md", "PART2-DEPLOYER-GUIDE.md")
