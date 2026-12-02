@@ -11,7 +11,9 @@ def test_an_outdated_database_answers_503_with_cors_headers(client, monkeypatch)
     assert r.status_code == 503 and r.json()["code"] == "DB_OUTDATED" and "0011" in r.json()["message"]
     assert r.headers.get("access-control-allow-origin") == "http://localhost:5173"
     h = client.get("/healthz")
-    assert h.status_code == 200  # health check itself never fails
+    assert h.status_code == 503  # outdated database reports realistic 503 status
+    assert h.json()["status"] == "degraded"
+    assert h.json()["database"] == "outdated"
 
 
 def test_healthz_reports_the_database_state(client):
@@ -45,13 +47,14 @@ def test_healthz_returns_live_runtime_and_schema_details(client, monkeypatch):
     assert isinstance(body["uptime_seconds"], (int, float))
     assert body["checked_at"].endswith("Z")
 
-    # Outdated DB reports status=degraded, database=outdated with real message
-    monkeypatch.setattr(dbguard, "check", lambda: (False, "Schema behind"))
-    h_deg = client.get("/healthz")
-    assert h_deg.status_code == 200
-    assert h_deg.json()["status"] == "degraded"
-    assert h_deg.json()["database"] == "outdated"
-    assert h_deg.json()["message"] == "Schema behind"
+    # Outdated DB reports HTTP 503 + status=degraded, database=outdated with real message
+    with monkeypatch.context() as mp:
+        mp.setattr(dbguard, "check", lambda: (False, "Schema behind"))
+        h_deg = client.get("/healthz")
+        assert h_deg.status_code == 503
+        assert h_deg.json()["status"] == "degraded"
+        assert h_deg.json()["database"] == "outdated"
+        assert h_deg.json()["message"] == "Schema behind"
 
     # Unreachable DB reports HTTP 503 + status=error + database=error (never cached 'ok')
     from app.core import db as core_db
@@ -67,3 +70,14 @@ def test_healthz_returns_live_runtime_and_schema_details(client, monkeypatch):
     assert err_body["database"] == "error"
     assert err_body["db_connected"] is False
     assert "MySQL connection refused" in err_body["message"]
+
+    # API guard also returns 503 DB_UNAVAILABLE when dbguard.check() hits a live DB exception
+    try:
+        dbguard.reset()
+        monkeypatch.setattr(core_db, "SessionLocal", fail_session)
+        api_err = client.post("/api/v1/auth/login", json={"email": "owner@demo.example.com", "password": "x"}, headers=ORIGIN)
+        assert api_err.status_code == 503
+        assert api_err.json()["code"] == "DB_UNAVAILABLE"
+    finally:
+        monkeypatch.undo()
+        dbguard.reset()

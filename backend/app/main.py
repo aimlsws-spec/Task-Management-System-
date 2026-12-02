@@ -88,7 +88,13 @@ def create_app() -> FastAPI:
 
     # One address for everything: when a `frontend/` folder (the built website) sits next to `app/`, this app serves it too.
     default_site = Path(__file__).resolve().parents[1] / "frontend"
-    _serve_website(app, s.frontend_dir or (str(default_site) if (default_site / "index.html").is_file() else ""))
+    site_dir = s.frontend_dir or (str(default_site) if (default_site / "index.html").is_file() else "")
+    _serve_website(app, site_dir)
+    if not site_dir:
+        @app.get("/", include_in_schema=False)
+        def root_health():
+            status_code, payload = dbguard.live_health()
+            return JSONResponse(payload, status_code=status_code)
     return app
 
 

@@ -8,7 +8,7 @@ This runs INSIDE the CORS middleware (see main.py), so both answers are readable
 
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import Request
@@ -86,9 +86,11 @@ def check() -> tuple[bool, str]:
         msg = (f"The database is not up to date: it is at version {current}, this app needs {head}."
                + (f" The automatic upgrade did not work ({why})." if why else "")
                + " Import the new tms_db_dump.sql (drop the old tables first) or run: alembic upgrade head")
-    except Exception as exc:  # noqa: BLE001 - never block the app because the check itself failed
-        log.warning("database version check skipped: %s", exc)
-        return True, ""
+    except Exception as exc:  # noqa: BLE001
+        msg = f"Database connectivity or version check failed ({type(exc).__name__}): {str(exc)[:180]}"
+        _state.update(ok=False, checked=now, message=msg)
+        log.error(msg)
+        return False, msg
     _state.update(ok=False, checked=now, message=msg)
     log.error(msg)
     return False, msg
@@ -107,7 +109,7 @@ def live_health() -> tuple[int, dict]:
     from app.core.db import SessionLocal
 
     settings = get_settings()
-    checked_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    checked_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     uptime_seconds = round(max(0.0, time.monotonic() - _STARTED_AT), 2)
 
     expected_revision: str | None = None
@@ -150,7 +152,9 @@ def live_health() -> tuple[int, dict]:
         return 503, payload
 
     schema_ok, schema_msg = check()
-    if schema_ok and expected_revision is not None and current_revision != expected_revision:
+    if (not schema_ok and expected_revision is not None and current_revision == expected_revision and "connectivity" in schema_msg.lower()) or (
+        schema_ok and expected_revision is not None and current_revision != expected_revision
+    ):
         reset()
         schema_ok, schema_msg = check()
         try:
@@ -178,7 +182,7 @@ def live_health() -> tuple[int, dict]:
     }
     if not up_to_date:
         payload["message"] = schema_msg or f"Database revision {current_revision} does not match expected {expected_revision}"
-    return 200, payload
+    return (200 if up_to_date else 503), payload
 
 
 async def guard(request: Request, call_next):
@@ -188,7 +192,8 @@ async def guard(request: Request, call_next):
     rid = getattr(request.state, "request_id", None)
     ok, msg = check()
     if not ok:
-        return JSONResponse({"code": "DB_OUTDATED", "message": msg, "details": {}, "request_id": rid}, status_code=503)
+        code = "DB_UNAVAILABLE" if "connectivity" in msg.lower() else "DB_OUTDATED"
+        return JSONResponse({"code": code, "message": msg, "details": {}, "request_id": rid}, status_code=503)
     try:
         return await call_next(request)
     except Exception:  # noqa: BLE001
