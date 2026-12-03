@@ -287,7 +287,7 @@ export function Dashboard() {
                 </div>
                 <div className="mt-2 text-base font-bold text-slate-900">Departments & Heads</div>
                 <p className="mt-1 text-xs text-slate-500">
-                  Create departments, name Department Heads and SubHeads, and set QA testers.
+                  Create departments and name Department Heads and SubHeads.
                 </p>
                 <div className="mt-4 flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
                   {can("department.manage") && (
@@ -624,10 +624,9 @@ function MyWork() {
           <div className="text-xs text-slate-500">Deadlines missed</div>
         </button>
       </div>
-      <dl className="mt-3 grid gap-x-6 gap-y-1 text-sm sm:grid-cols-3">
+      <dl className="mt-3 grid gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
         <div><dt className="text-xs text-slate-500">My head</dt><dd className="font-medium">{e.head?.full_name ?? "No head (CEO / Founder review)"}</dd></div>
         <div><dt className="text-xs text-slate-500">Reports to</dt><dd className="font-medium">{e.reports_to?.full_name ?? "–"}</dd></div>
-        <div><dt className="text-xs text-slate-500">QA tester</dt><dd className="font-medium">{e.qa?.full_name ?? "None"}</dd></div>
       </dl>
       {missOpen && <DeadlineMissModal employeeId="me" onClose={() => setMissOpen(false)} />}
     </Card>

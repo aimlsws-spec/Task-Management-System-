@@ -15,7 +15,6 @@ type Dept = {
   sub_head_employee_id: number | null;
   head_employee_ids?: number[];
   sub_head_employee_ids?: number[];
-  qa_employee_id: number | null;
   is_active: boolean;
   is_system: boolean;
   self_service: boolean;
@@ -24,7 +23,7 @@ type Dept = {
 };
 type Emp = { id: number; full_name: string; is_active: boolean };
 
-/** Administration > Departments: add, rename, activate/deactivate, delete, choose heads and QA testers, control sign-up visibility. */
+/** Administration > Departments: add, rename, activate/deactivate, delete, choose heads and subheads, control sign-up visibility. */
 export function Departments() {
   const qc = useQueryClient();
   const { can } = useAuth();
@@ -98,12 +97,8 @@ export function Departments() {
     mutationFn: (v: { id: number; subhead: number | null }) => api(`/departments/${v.id}/subhead`, { method: "PUT", body: { sub_head_employee_id: v.subhead } }),
     onSuccess: () => { setNotice("Department SubHead updated."); refresh(); },
   });
-  const setQa = useMutation({
-    mutationFn: (v: { id: number; qa: number | null }) => api(`/departments/${v.id}/qa`, { method: "PUT", body: { qa_employee_id: v.qa } }),
-    onSuccess: refresh,
-  });
   const submit = (e: FormEvent) => { e.preventDefault(); create.mutate(); };
-  const err = create.error ?? patch.error ?? del.error ?? setHead.error ?? setSubHead.error ?? setQa.error;
+  const err = create.error ?? patch.error ?? del.error ?? setHead.error ?? setSubHead.error;
 
   const currentSelectedCompany = companies.data?.find((c) => String(c.id) === selectedCompanyId);
   const filteredDepts = depts.data?.filter(
@@ -255,7 +250,6 @@ export function Departments() {
                   <th className="p-3">Company</th>
                   <th className="p-3">Head</th>
                   <th className="p-3">SubHead</th>
-                  <th className="p-3">QA tester</th>
                   <th className="p-3">Shown at sign-up</th>
                   <th className="p-3">Status</th>
                   <th className="p-3" />
@@ -301,14 +295,6 @@ export function Departments() {
                         <option value="">No subhead</option>
                         {emps.data?.items.filter((e) => e.is_active || e.id === d.sub_head_employee_id).map((e) => <option key={e.id} value={e.id}>{e.full_name}</option>)}
                       </Select>
-                    </td>
-                    <td className="p-3">
-                      {d.is_system ? <span className="text-slate-400">—</span> : (
-                        <Select className="max-w-56 text-xs" aria-label={`QA tester for ${d.name}`} value={d.qa_employee_id ?? ""} onChange={(e) => setQa.mutate({ id: d.id, qa: e.target.value ? Number(e.target.value) : null })}>
-                          <option value="">No QA step</option>
-                          {emps.data?.items.filter((e) => e.is_active || e.id === d.qa_employee_id).map((e) => <option key={e.id} value={e.id}>{e.full_name}</option>)}
-                        </Select>
-                      )}
                     </td>
                     <td className="p-3">
                       {d.is_system ? <span className="text-slate-400">—</span> : (
