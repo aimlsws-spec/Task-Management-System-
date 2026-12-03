@@ -84,7 +84,7 @@ def project_deadlines(db: Session, now: datetime) -> int:
     return n
 
 
-def tick(db: Session, now: datetime | None = None, scan: bool = True) -> dict:
+def tick(db: Session, now: datetime | None = None, scan: bool = True, send_email: bool = True) -> dict:
     """One pass over every background job. `scan=False` skips the minute-level scanners (used between scans)."""
     explicit_now = now is not None  # tests pass a fixed moment; real runs read the clock again before sending email
     now = now or clock.utcnow()
@@ -99,7 +99,8 @@ def tick(db: Session, now: datetime | None = None, scan: bool = True) -> dict:
             result["unconfirmed_alerts"] = _step(db, "unconfirmed_alert", lambda: _alert_unconfirmed(db, now))
     pushed = _step(db, "outbox_relay", lambda: service.relay_outbox(db)) or []
     result["notified"] = len(pushed)
-    result["emails"] = _step(db, "email_dispatch", lambda: mailer.dispatch_emails(db, now if explicit_now else clock.utcnow()))
+    if send_email:
+        result["emails"] = _step(db, "email_dispatch", lambda: mailer.dispatch_emails(db, now if explicit_now else clock.utcnow()))
     status = db.get(SystemSetting, "scheduler_status")
     value = {"last_tick_at": now.isoformat() + "Z", "scanned": scan}
     if status is None:
@@ -110,7 +111,7 @@ def tick(db: Session, now: datetime | None = None, scan: bool = True) -> dict:
     return result
 
 
-def run_locked(factory: Callable[[], Session], now: datetime | None = None, scan: bool = True) -> dict | None:
+def run_locked(factory: Callable[[], Session], now: datetime | None = None, scan: bool = True, send_email: bool = True) -> dict | None:
     """Run ONE pass, but only if no other pass is running (cron, a second cron, or the Admin button).
 
     The guard is a named lock (GET_LOCK, available in every MySQL and MariaDB version) held on its own connection. The
@@ -124,7 +125,7 @@ def run_locked(factory: Callable[[], Session], now: datetime | None = None, scan
             log.info("another scheduler pass is running; skipping this one")
             return None
         with factory() as db:
-            return tick(db, now=now, scan=scan)
+            return tick(db, now=now, scan=scan) if send_email else tick(db, now=now, scan=scan, send_email=False)
     finally:
         try:
             if name is not None:

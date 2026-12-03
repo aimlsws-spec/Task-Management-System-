@@ -60,9 +60,10 @@ def create_app() -> FastAPI:
         path = request.url.path
         if path.startswith("/api") and not path.startswith("/api/v1/companies/logos/"):
             response.headers["Cache-Control"] = "no-store"
-        if s.mail_after_request and response.status_code < 400 and path.startswith("/api/v1"):
+        if (s.mail_after_request or s.env != "test") and response.status_code < 400 and path.startswith("/api/v1"):
             should_kick = False
-            if request.method in ("POST", "PUT", "PATCH", "DELETE") and not path.startswith(("/api/v1/auth", "/api/v1/notifications")):
+            is_auth_noise = path.startswith("/api/v1/auth") and path not in ("/api/v1/auth/signup", "/api/v1/auth/founder-signup")
+            if request.method in ("POST", "PUT", "PATCH", "DELETE") and not is_auth_noise and not path.startswith("/api/v1/notifications"):
                 should_kick = True
             elif request.method == "GET" and not path.startswith("/api/v1/auth"):
                 from app.jobs.kick import should_scan
@@ -73,7 +74,7 @@ def create_app() -> FastAPI:
 
                 from app.jobs.kick import kick
 
-                response.background = BackgroundTask(kick)
+                response.background = BackgroundTask(kick, send_email=s.mail_after_request)
         return response
 
     api = APIRouter(prefix="/api/v1")

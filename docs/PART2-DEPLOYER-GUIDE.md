@@ -43,7 +43,16 @@ This **Version 1 Part 2** package contains **only** the new features, schema mig
      TMS_APP_BASE_URL=https://aitms.seawindsolution.com
      TMS_CORS_ORIGINS=https://aitms.seawindsolution.com,http://localhost:5173
      TMS_COOKIE_SECURE=true
+     TMS_MAIL_AFTER_REQUEST=true
+     TMS_EMAIL_BACKEND=smtp
+     TMS_SMTP_HOST=mail.seawind.co.in
+     TMS_SMTP_PORT=465
+     TMS_SMTP_SECURITY=ssl
+     TMS_SMTP_USER=your-smtp-user
+     TMS_SMTP_PASSWORD=your-smtp-password
+     TMS_EMAIL_FROM="SeaWind Tasks <your-smtp-user>"
      ```
+   - *(Recommended for 24/7 overdue & deadline reminders even when nobody is logged in: add a 1-minute cPanel Cron Job running `/home/USERNAME/virtualenv/DOMAIN/3.12/bin/python /home/USERNAME/DOMAIN/app/jobs/run_once.py >> /home/USERNAME/DOMAIN/logs/cron.log 2>&1`.)*
    - In **cPanel → Setup Python App (Python 3.12.16)**:
      - Startup file: `passenger_wsgi.py`
      - Entry point: `application`

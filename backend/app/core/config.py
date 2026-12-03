@@ -41,9 +41,9 @@ class Settings(BaseSettings):
     # so a browser refresh works on hosting where only the API runs through Passenger. Leave empty when nginx/Apache does it.
     frontend_dir: str = ""
     # ADR 007: after a successful change (create task/project, comment, ...) process notifications and email right away, in the
-    # same worker AFTER the response was sent, so mail does not depend on the cron job being set up. Cron stays the safety net
-    # and the only thing that is guaranteed to run reminders when nobody is using the site. Off by default (tests, dev).
-    mail_after_request: bool = False
+    # same worker AFTER the response was sent, so mail and in-app notifications do not depend on a cron job being set up.
+    # Enabled by default so cPanel deployments work out of the box; set false (or run cron) only when offloading email to cron.
+    mail_after_request: bool = True
     # ADR 008: every sign-in (and sign-up) needs a one-time code mailed to the person's registered address. Switch off only as an
     # emergency measure when mail cannot be delivered; the Admin can then still get in.
     otp_enabled: bool = True

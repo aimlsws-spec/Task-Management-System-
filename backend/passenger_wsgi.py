@@ -16,4 +16,5 @@ from a2wsgi import ASGIMiddleware  # noqa: E402
 
 from app.main import app  # noqa: E402
 
-application = ASGIMiddleware(app, wait_time=5.0)
+# Wait up to 25 s after yielding the HTTP response so post-response background tasks (outbox relay + 20 s SMTP timeout) finish cleanly.
+application = ASGIMiddleware(app, wait_time=25.0)

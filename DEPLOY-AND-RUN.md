@@ -44,7 +44,8 @@ This package contains the **complete working codebase** (Version 1 Part 1 + Part
 1. **Database:** Import `tms_db_dump.sql` into your cPanel MySQL database (`utf8mb4_unicode_ci`).
 2. **Backend (`api.aitms.seawindsolution.com`):**
    - Upload/extract `backend/` into your cPanel Python App folder.
-   - Edit `backend/.env` with your cPanel MySQL credentials (`TMS_DATABASE_URL`), keeping `TMS_ENV=prod`, `TMS_APP_BASE_URL=https://aitms.seawindsolution.com`, `TMS_CORS_ORIGINS=https://aitms.seawindsolution.com,http://localhost:5173`, `TMS_COOKIE_SECURE=true`.
+   - Edit `backend/.env` with your cPanel MySQL credentials (`TMS_DATABASE_URL`), keeping `TMS_ENV=prod`, `TMS_APP_BASE_URL=https://aitms.seawindsolution.com`, `TMS_CORS_ORIGINS=https://aitms.seawindsolution.com,http://localhost:5173`, `TMS_COOKIE_SECURE=true`, `TMS_MAIL_AFTER_REQUEST=true`, and valid SMTP settings (`TMS_EMAIL_BACKEND=smtp`).
+   - *(Optional for 24/7 scheduled overdue/reminder delivery when nobody is logged in: configure a 1-minute cPanel Cron Job to run `app/jobs/run_once.py`.)*
    - In **cPanel -> Setup Python App (Python 3.12.16)**:
      - Startup file: `passenger_wsgi.py`
      - Entry point: `application`

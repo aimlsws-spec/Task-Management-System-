@@ -199,6 +199,7 @@ def job_status(p: Principal = Depends(require("notification.rules.manage"))):
     return {
         "scheduler": st.value if st else None, "scheduler_age_seconds": age,
         "scheduler_running": age is not None and age <= SCHEDULER_STALE_SECONDS,  # the cron job runs every minute
+        "mail_after_request": s.mail_after_request,
         "email_backend": s.email_backend,
         "smtp_configured": bool(s.smtp_host), "app_base_url": s.app_base_url,
         "email_links_are_local": any(h in s.app_base_url for h in ("localhost", "127.0.0.1", "0.0.0.0")), "pending_events": count(select(OutboxEvent).where(OutboxEvent.status == "pending")),
