@@ -101,10 +101,15 @@ export function Departments() {
   const err = create.error ?? patch.error ?? del.error ?? setHead.error ?? setSubHead.error;
 
   const currentSelectedCompany = companies.data?.find((c) => String(c.id) === selectedCompanyId);
-  const filteredDepts = depts.data?.filter(
-    (d) => !filterCompanyId || String(d.company_id) === filterCompanyId || d.company_ids?.includes(Number(filterCompanyId))
-  ) || [];
-  const customDeptsCount = filteredDepts.filter((d) => !d.is_system && d.code !== "UNASSIGNED").length;
+  const filteredDepts =
+    depts.data?.filter(
+      (d) =>
+        !d.is_system &&
+        d.code !== "UNASSIGNED" &&
+        d.code !== "MGMT" &&
+        (!filterCompanyId || String(d.company_id) === filterCompanyId || d.company_ids?.includes(Number(filterCompanyId)))
+    ) || [];
+  const customDeptsCount = filteredDepts.length;
 
   return (
     <>
@@ -285,13 +290,13 @@ export function Departments() {
                       </span>
                     </td>
                     <td className="p-3">
-                      <Select className="max-w-56 text-xs" value={d.head_employee_id ?? ""} onChange={(e) => setHead.mutate({ id: d.id, head: e.target.value ? Number(e.target.value) : null })}>
+                      <Select className="min-w-36 max-w-56 text-xs" value={d.head_employee_id ?? ""} onChange={(e) => setHead.mutate({ id: d.id, head: e.target.value ? Number(e.target.value) : null })}>
                         <option value="">No head</option>
                         {emps.data?.items.filter((e) => e.is_active || e.id === d.head_employee_id).map((e) => <option key={e.id} value={e.id}>{e.full_name}</option>)}
                       </Select>
                     </td>
                     <td className="p-3">
-                      <Select className="max-w-56 text-xs" value={d.sub_head_employee_id ?? ""} onChange={(e) => setSubHead.mutate({ id: d.id, subhead: e.target.value ? Number(e.target.value) : null })}>
+                      <Select className="min-w-36 max-w-56 text-xs" value={d.sub_head_employee_id ?? ""} onChange={(e) => setSubHead.mutate({ id: d.id, subhead: e.target.value ? Number(e.target.value) : null })}>
                         <option value="">No subhead</option>
                         {emps.data?.items.filter((e) => e.is_active || e.id === d.sub_head_employee_id).map((e) => <option key={e.id} value={e.id}>{e.full_name}</option>)}
                       </Select>
