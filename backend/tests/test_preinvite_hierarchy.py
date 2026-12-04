@@ -104,8 +104,8 @@ def test_ceo_and_coo_build_preinvite_hierarchy_and_autowire_signups(client, seed
     assert coo_me["employee"]["job_title"] == "COO"
     assert coo_me["employee"]["reports_to"]["id"] == ceo_emp_id
 
-    # 4. Now COO (before inviting staff) ALSO creates a new SubHead position under Sales Head in the blueprint
-    r_sub_pos = client.post(
+    # 4. COO does NOT have hierarchy or department management access (both return 403)
+    r_coo_denied = client.post(
         f"{API}/hierarchy/positions",
         headers=h_coo,
         json={
@@ -116,17 +116,29 @@ def test_ceo_and_coo_build_preinvite_hierarchy_and_autowire_signups(client, seed
             "parent_position_id": head_pos_id,
         },
     )
-    assert r_sub_pos.status_code == 201, r_sub_pos.text
-
-    # COO CANNOT create a CEO or another Manager position (>= rank 70)
+    assert r_coo_denied.status_code == 403
     assert (
         client.post(
-            f"{API}/hierarchy/positions",
+            f"{API}/departments",
             headers=h_coo,
-            json={"company_id": cid, "title": "Another COO", "role_code": "manager"},
+            json={"name": "COO Dept", "code": "COOD", "company_id": cid},
         ).status_code
         == 403
     )
+
+    # CEO creates the new SubHead position under Sales Head in the blueprint
+    r_sub_pos = client.post(
+        f"{API}/hierarchy/positions",
+        headers=h_ceo,
+        json={
+            "company_id": cid,
+            "title": "Sales Team Lead",
+            "role_code": "sub_head",
+            "department_id": sales_dept_id,
+            "parent_position_id": head_pos_id,
+        },
+    )
+    assert r_sub_pos.status_code == 201, r_sub_pos.text
 
     # 5. Send invites in REVERSE order: Sales Rep signs up BEFORE Sales Head!
     inv_rep = client.post(

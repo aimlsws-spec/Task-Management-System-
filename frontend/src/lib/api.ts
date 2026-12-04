@@ -80,7 +80,8 @@ function httpFallbackMessage(status: number, fallback: string): string {
     case 502:
     case 503:
     case 504:
-      return "The server is temporarily unavailable or restarting. Please try again in a few seconds.";
+    case 508:
+      return "The server is temporarily unavailable or busy. Please try again in a few seconds.";
     default:
       return fallback || "Something went wrong. Please try again.";
   }

@@ -2,6 +2,7 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     CheckConstraint,
     Column,
@@ -14,7 +15,6 @@ from sqlalchemy import (
     Numeric,
     String,
     Table,
-    Text,
     UniqueConstraint,
     text,
 )
@@ -213,6 +213,7 @@ class RoleInvite(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True)
     role_id: Mapped[int] = mapped_column(ForeignKey("roles.id"))
     post_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    supervised_department_ids: Mapped[list[int] | None] = mapped_column(JSON, nullable=True)
     created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.utcnow)
     claimed_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)

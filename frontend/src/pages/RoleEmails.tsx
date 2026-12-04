@@ -17,6 +17,8 @@ type Invite = {
   company_name?: string | null;
   department_id?: number | null;
   department_name?: string | null;
+  supervised_department_ids?: number[];
+  supervised_departments?: { id: number; name: string; code: string }[];
   position_id?: number | null;
   position_title?: string | null;
   reports_to_employee_id?: number | null;
@@ -48,6 +50,7 @@ export function RoleEmails() {
   const isAdmin = me?.roles?.includes("admin");
   const isCeo = me?.roles?.includes("ceo") && !isOwner && !isAdmin;
   const isManager = me?.roles?.includes("manager") && !isOwner && !isAdmin && !isCeo;
+  const supervisedIds = me?.employee?.supervised_department_ids ?? [];
 
   const allowedRoles = useMemo(() => {
     if (isManager) {
@@ -67,6 +70,7 @@ export function RoleEmails() {
   const [reportsToId, setReportsToId] = useState<string>("");
   const [companyId, setCompanyId] = useState<string>("");
   const [departmentId, setDepartmentId] = useState<string>("");
+  const [supervisedDeptIds, setSupervisedDeptIds] = useState<number[]>([]);
 
   const companiesQuery = useQuery({
     queryKey: ["companies"],
@@ -95,7 +99,7 @@ export function RoleEmails() {
   const positionsQuery = useQuery({
     queryKey: ["hierarchy-positions", activeCompanyId],
     queryFn: () => api<OrgPosition[]>("/hierarchy/positions", { params: { company_id: activeCompanyId } }),
-    enabled: Boolean(activeCompanyId),
+    enabled: Boolean(activeCompanyId) && can("hierarchy.manage"),
   });
   const openPositions = useMemo(
     () =>
@@ -103,9 +107,10 @@ export function RoleEmails() {
         (p) =>
           !p.assigned_employee_id &&
           !p.invite &&
-          allowedRoles.some((r) => r.value === p.role_code),
+          allowedRoles.some((r) => r.value === p.role_code) &&
+          (!isManager || supervisedIds.length === 0 || (p.department_id != null && supervisedIds.includes(p.department_id))),
       ),
-    [positionsQuery.data, allowedRoles],
+    [positionsQuery.data, allowedRoles, isManager, supervisedIds],
   );
 
   const activeManagersQuery = useQuery({
@@ -118,18 +123,21 @@ export function RoleEmails() {
   });
 
   // Filter strictly to non-system, active departments belonging to the active company
+  // (and supervised departments when the caller is a department-scoped COO).
   const companyDepartments = useMemo(() => {
     return allDepartments.filter((d) => {
       if (d.code === "UNASSIGNED" || d.code === "MGMT" || d.is_system) return false;
+      if (isManager && supervisedIds.length > 0 && !supervisedIds.includes(d.id)) return false;
       if (d.company_id === activeCompanyId) return true;
       const cids = (d as any).company_ids;
       if (Array.isArray(cids) && cids.includes(activeCompanyId)) return true;
       return false;
     });
-  }, [allDepartments, activeCompanyId]);
+  }, [allDepartments, activeCompanyId, isManager, supervisedIds]);
 
   const isExecutiveRole = ["owner", "ceo", "manager"].includes(role);
   const isDeptRequired = ["employee", "sub_head", "department_head"].includes(role);
+  const isManagerScopeRequired = role === "manager" && !positionId && companyDepartments.length > 0;
   const showCompanyPicker = !isCeo && !isManager ? companies.length > 0 : companies.length > 1;
 
   useEffect(() => {
@@ -147,9 +155,11 @@ export function RoleEmails() {
     setCompanyId(newCid);
     setPositionId("");
     setReportsToId("");
+    setSupervisedDeptIds([]);
     const cidNum = Number(newCid);
     const depts = allDepartments.filter((d) => {
       if (d.code === "UNASSIGNED" || d.code === "MGMT" || d.is_system) return false;
+      if (isManager && supervisedIds.length > 0 && !supervisedIds.includes(d.id)) return false;
       if (d.company_id === cidNum) return true;
       const cids = (d as any).company_ids;
       return Array.isArray(cids) && cids.includes(cidNum);
@@ -159,6 +169,7 @@ export function RoleEmails() {
 
   const handleRoleChange = (newRole: string) => {
     setRole(newRole);
+    setSupervisedDeptIds([]);
     if (["employee", "sub_head", "department_head"].includes(newRole)) {
       if (companyDepartments.length > 0) {
         setDepartmentId(String(companyDepartments[0].id));
@@ -196,6 +207,7 @@ export function RoleEmails() {
           role_code: role,
           company_id: activeCompanyId,
           department_id: isExecutiveRole ? (departmentId ? Number(departmentId) : undefined) : Number(departmentId),
+          supervised_department_ids: role === "manager" ? supervisedDeptIds : undefined,
           post_name: postName.trim() || undefined,
           position_id: positionId ? Number(positionId) : undefined,
           reports_to_employee_id: reportsToId ? Number(reportsToId) : undefined,
@@ -206,6 +218,7 @@ export function RoleEmails() {
       setPostName("");
       setPositionId("");
       setReportsToId("");
+      setSupervisedDeptIds([]);
       refresh();
     },
   });
@@ -226,6 +239,7 @@ export function RoleEmails() {
 
   const canSubmit =
     !add.isPending &&
+    (!isManagerScopeRequired || supervisedDeptIds.length > 0) &&
     (Boolean(positionId) || !isDeptRequired || (companyDepartments.length > 0 && !!departmentId));
 
   const submit = (e: FormEvent) => {
@@ -247,12 +261,14 @@ export function RoleEmails() {
         }
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            <Link
-              to="/departments"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 shadow-sm hover:bg-slate-50 transition-colors"
-            >
-              <Building2 size={15} /> Departments
-            </Link>
+            {can("department.manage") && (
+              <Link
+                to="/departments"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 shadow-sm hover:bg-slate-50 transition-colors"
+              >
+                <Building2 size={15} /> Departments
+              </Link>
+            )}
             {can("hierarchy.manage") && (
               <Link
                 to="/hierarchy"
@@ -278,15 +294,21 @@ export function RoleEmails() {
             </span>
           </div>
         </div>
-        <div className="flex items-center gap-3 font-medium">
-          <Link to="/departments" className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900">
-            <ArrowLeft size={13} /> Step 2: Departments
-          </Link>
-          <span className="text-slate-300">·</span>
-          <Link to="/hierarchy" className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900">
-            Step 3: Hierarchy
-          </Link>
-        </div>
+        {(can("department.manage") || can("hierarchy.manage")) && (
+          <div className="flex items-center gap-3 font-medium">
+            {can("department.manage") && (
+              <Link to="/departments" className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900">
+                <ArrowLeft size={13} /> Step 2: Departments
+              </Link>
+            )}
+            {can("department.manage") && can("hierarchy.manage") && <span className="text-slate-300">·</span>}
+            {can("hierarchy.manage") && (
+              <Link to="/hierarchy" className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900">
+                Step 3: Hierarchy
+              </Link>
+            )}
+          </div>
+        )}
       </div>
 
       <Card className="mb-5 p-5">
@@ -305,12 +327,14 @@ export function RoleEmails() {
                   </p>
                 </div>
               </div>
-              <Link
-                to={`/departments?add=1&company_id=${activeCompanyId}`}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-amber-800 transition-colors"
-              >
-                <Building2 size={14} /> Create Departments First →
-              </Link>
+              {can("department.manage") && (
+                <Link
+                  to={`/departments?add=1&company_id=${activeCompanyId}`}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-amber-800 transition-colors"
+                >
+                  <Building2 size={14} /> Create Departments First →
+                </Link>
+              )}
             </div>
           </div>
         )}
@@ -398,6 +422,74 @@ export function RoleEmails() {
                 )}
               </Select>
             </Field>
+          ) : role === "manager" ? (
+            <div className="w-full rounded-lg border border-indigo-200 bg-indigo-50/40 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <div>
+                  <span className="text-xs font-semibold text-slate-800">Departments Supervised by COO *</span>
+                  <span className="ml-2 text-xs text-slate-500">
+                    ({supervisedDeptIds.length} of {companyDepartments.length} selected)
+                  </span>
+                </div>
+                {companyDepartments.length > 0 && (
+                  <div className="flex items-center gap-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setSupervisedDeptIds(companyDepartments.map((d) => d.id))}
+                      className="text-indigo-700 hover:underline font-medium"
+                    >
+                      Select all
+                    </button>
+                    <span className="text-slate-300">|</span>
+                    <button
+                      type="button"
+                      onClick={() => setSupervisedDeptIds([])}
+                      className="text-slate-600 hover:underline"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
+              </div>
+              {companyDepartments.length === 0 ? (
+                <div className="text-xs text-slate-500">No departments created in this company yet.</div>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {companyDepartments.map((d) => {
+                    const checked = supervisedDeptIds.includes(d.id);
+                    return (
+                      <label
+                        key={d.id}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-xs font-medium cursor-pointer transition-colors ${
+                          checked
+                            ? "bg-indigo-600 text-white border-indigo-600"
+                            : "bg-white text-slate-700 border-slate-200 hover:border-indigo-300"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          className="sr-only"
+                          checked={checked}
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setSupervisedDeptIds((prev) => (prev.includes(d.id) ? prev : [...prev, d.id]));
+                            } else {
+                              setSupervisedDeptIds((prev) => prev.filter((id) => id !== d.id));
+                            }
+                          }}
+                        />
+                        <span>{d.name}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+              {isManagerScopeRequired && supervisedDeptIds.length === 0 && (
+                <p className="mt-1.5 text-[11px] text-amber-700">
+                  Select at least one department. This COO will only access, invite employees to, and receive task loop notifications for the selected departments.
+                </p>
+              )}
+            </div>
           ) : (
             <Field label="Department Scope">
               <div className="h-10 px-3 flex items-center text-xs font-medium text-slate-500 bg-slate-100 rounded-lg border border-slate-200 w-full sm:w-52">
@@ -486,7 +578,17 @@ export function RoleEmails() {
                     {i.company_name || `Company #${i.company_id || 1}`}
                   </td>
                   <td className="p-3 text-xs text-slate-600">
-                    <div>{i.department_name || (["owner", "ceo", "manager"].includes(i.role_code) ? "Executive / Leadership" : "—")}</div>
+                    {i.role_code === "manager" && i.supervised_departments && i.supervised_departments.length > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {i.supervised_departments.map((d) => (
+                          <span key={d.id} className="inline-flex items-center px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[11px] font-medium border border-indigo-200">
+                            {d.name}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <div>{i.department_name || (["owner", "ceo", "manager"].includes(i.role_code) ? "Executive / Leadership" : "—")}</div>
+                    )}
                     {(i.position_title || i.reports_to_name) && (
                       <div className="mt-0.5 text-[11px] text-indigo-700">
                         {i.position_title ? `Seat: ${i.position_title}` : ""}

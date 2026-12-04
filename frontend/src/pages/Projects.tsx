@@ -61,7 +61,8 @@ export function Projects() {
   const list = useQuery({
     queryKey: ["projects", companyFilter],
     queryFn: () => api<ProjectSummary[]>("/projects", { params: { company_id: companyFilter || undefined } }),
-    refetchInterval: 6000,
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
   });
   const [creating, setCreating] = useState(sp.get("new") === "1");
   return (

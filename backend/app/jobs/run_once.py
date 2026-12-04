@@ -53,6 +53,27 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--interval", type=int, default=10, help="seconds between passes when --duration is used")
     ap.add_argument("--check", action="store_true", help="print the database version and exit")
     args = ap.parse_args(argv)
+
+    # Acquire a non-blocking OS file lock BEFORE importing SQLAlchemy/Alembic so overlapping cron invocations
+    # exit instantly with zero disk/CPU waste on CloudLinux shared hosting.
+    lock_fh = None
+    if not args.check:
+        try:
+            import fcntl
+
+            lock_path = ROOT / "logs" / ".cron.lock"
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_fh = open(lock_path, "a+")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except ImportError:
+            pass  # Windows dev environments have no fcntl; MySQL GET_LOCK still guards concurrency
+        except BlockingIOError:
+            if lock_fh:
+                lock_fh.close()
+            return 0
+        except OSError:
+            pass
+
     _setup_logging(args.log_file)
 
     engine = None
@@ -80,7 +101,14 @@ def main(argv: list[str] | None = None) -> int:
             if scan:
                 last_scan = time.monotonic()
             passes += 1
-            log.info("pass %d done: %s", passes, {k: v for k, v in result.items()})
+            em = result.get("emails") or {}
+            had_work = bool(
+                result.get("notified")
+                or sum(em.values())
+                or any(isinstance(v, dict) and any(v.values()) for v in result.values())
+            )
+            if had_work:
+                log.info("pass %d done: %s", passes, {k: v for k, v in result.items()})
             if time.monotonic() - started + args.interval >= args.duration:
                 return 0
             time.sleep(args.interval)
@@ -88,6 +116,11 @@ def main(argv: list[str] | None = None) -> int:
         log.exception("scheduler run failed")
         return 1
     finally:
+        if lock_fh is not None:
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
         if engine is not None:
             engine.dispose()
         logging.shutdown()

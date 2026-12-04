@@ -334,6 +334,9 @@ def recent_activity(db: Session, p: Principal, limit: int = 25) -> list[dict]:
 
     limit = max(1, min(limit, 50))
     cids = p.company_ids()
+    scope_emp_ids = p.scope_employee_ids("task.view")
+    managed_depts = p.managed_department_ids()
+    me_emp_id = p.employee.id if p.employee else -1
     rows = db.scalars(
         select(ActivityLog)
         .where(ActivityLog.action.in_(_ACTIVITY_ACTIONS))
@@ -349,6 +352,8 @@ def recent_activity(db: Session, p: Principal, limit: int = 25) -> list[dict]:
     user_emp_names = dict(db.execute(select(Employee.user_id, Employee.full_name)).all())
     user_emails = dict(db.execute(select(User.id, User.email)).all())
 
+    from app.modules.tasks import projects as proj_mod
+
     out: list[dict] = []
     for r in rows:
         t = tasks_map.get(r.task_id) if r.task_id else None
@@ -363,6 +368,18 @@ def recent_activity(db: Session, p: Principal, limit: int = 25) -> list[dict]:
                 comp_id = r.after_json.get("company_id")
             if comp_id is None or comp_id not in cids:
                 continue
+        if scope_emp_ids is not None:
+            if t is not None:
+                in_dept = managed_depts is not None and t.department_id in managed_depts
+                if not (in_dept or t.assignee_id in scope_emp_ids or t.assigned_by_id == me_emp_id):
+                    continue
+            elif pr is not None:
+                if not proj_mod.can_view(db, p, pr):
+                    continue
+            elif managed_depts is not None:
+                after_d = (r.after_json or {}).get("department_id") if isinstance(r.after_json, dict) else None
+                if not after_d or int(after_d) not in managed_depts:
+                    continue
         before = r.before_json if isinstance(r.before_json, dict) else {}
         after = r.after_json if isinstance(r.after_json, dict) else {}
         actor = user_emp_names.get(r.actor_user_id) or user_emails.get(r.actor_user_id) or "System"

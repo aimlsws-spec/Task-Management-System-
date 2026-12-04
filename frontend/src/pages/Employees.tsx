@@ -11,9 +11,10 @@ import { Can, useAuth } from "@/lib/auth";
 type Employee = {
   id: number; employee_code: string; full_name: string; email: string; job_title: string | null;
   department_id: number; company_id?: number; status: string; is_active: boolean; roles: string[]; reports_to_id: number | null;
+  supervised_department_ids?: number[];
   missed_deadline_count?: number;
 };
-type Dept = { id: number; name: string; code: string; company_id?: number; is_active: boolean };
+type Dept = { id: number; name: string; code: string; company_id?: number; company_ids?: number[]; is_active: boolean; is_system?: boolean };
 type Company = { id: number; name: string; code: string };
 type Page = { items: Employee[]; total: number };
 
@@ -22,6 +23,8 @@ export function Employees() {
   const { can, me } = useAuth();
   const isOwner = Boolean(me?.roles?.includes("owner"));
   const isCeo = Boolean(me?.roles?.includes("ceo") && !isOwner && !me?.roles?.includes("admin"));
+  const isManager = Boolean(me?.roles?.includes("manager") && !isOwner && !me?.roles?.includes("admin") && !isCeo);
+  const callerSupervisedIds = me?.employee?.supervised_department_ids ?? [];
 
   const [params] = useSearchParams();
   const [q, setQ] = useState("");
@@ -38,6 +41,17 @@ export function Employees() {
     queryFn: () => api<Page>("/employees", { params: { q, department_id: dept, company_id: companyId || undefined, page_size: 100 } }),
   });
   const deptName = (id: number) => depts.data?.find((d) => d.id === id)?.name ?? "—";
+  const visibleDepts = useMemo(
+    () =>
+      (depts.data ?? []).filter(
+        (d) =>
+          !d.is_system &&
+          d.code !== "MGMT" &&
+          d.code !== "UNASSIGNED" &&
+          (!isManager || callerSupervisedIds.length === 0 || callerSupervisedIds.includes(d.id)),
+      ),
+    [depts.data, isManager, callerSupervisedIds],
+  );
   const byId = new Map(list.data?.items.map((e) => [e.id, e.full_name]));
 
   const deactivate = useMutation({
@@ -109,7 +123,7 @@ export function Employees() {
         )}
         <Select className="w-full sm:max-w-xs" value={dept} onChange={(e) => setDept(e.target.value)}>
           <option value="">All departments</option>
-          {depts.data?.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+          {visibleDepts.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
         </Select>
       </div>
       <Card className="overflow-x-auto">
@@ -129,7 +143,19 @@ export function Employees() {
                 return (
                   <tr key={e.id} className="border-b border-slate-100 last:border-0 hover:bg-slate-50/80 transition-colors">
                     <td className="p-3"><div className="font-medium text-slate-900">{displayName}</div><div className="text-xs text-slate-500">{e.employee_code} · {displayTitle}</div></td>
-                    <td className="p-3 text-slate-700">{deptName(e.department_id)}</td>
+                    <td className="p-3 text-slate-700">
+                      {e.roles.includes("manager") && e.supervised_department_ids && e.supervised_department_ids.length > 0 ? (
+                        <div className="flex flex-wrap gap-1">
+                          {e.supervised_department_ids.map((did) => (
+                            <span key={did} className="inline-flex items-center px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[11px] font-medium border border-indigo-200">
+                              {deptName(did)}
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        deptName(e.department_id)
+                      )}
+                    </td>
                     <td className="p-3"><div className="flex flex-wrap gap-1">{visibleRoles.map((r) => <Badge key={r} tone={r === "owner" ? "orange" : r === "ceo" ? "purple" : r === "manager" ? "indigo" : "grey"}>{r === "owner" ? "Founder" : r.replace("_", " ")}</Badge>)}</div></td>
                     <td className="p-3 text-slate-700">{e.reports_to_id ? byId.get(e.reports_to_id) ?? `#${e.reports_to_id}` : "—"}</td>
                     <td className="p-3">
@@ -186,10 +212,36 @@ export function Employees() {
 const ALL_ROLES = ["employee", "sub_head", "department_head", "manager", "ceo", "owner"];
 
 function EditEmployee({ emp, depts, employees, isCeo, onClose, onDone }: { emp: Employee; depts: Dept[]; employees: Employee[]; isCeo: boolean; onClose: () => void; onDone: () => void }) {
+  const { can, me } = useAuth();
+  const isOwner = Boolean(me?.roles?.includes("owner"));
+  const isAdmin = Boolean(me?.roles?.includes("admin"));
+  const isManager = Boolean(me?.roles?.includes("manager") && !isOwner && !isAdmin && !isCeo);
+  const callerSupervisedIds = me?.employee?.supervised_department_ids ?? [];
+  const canManageHierarchy = can("hierarchy.manage");
+
   const allowedRoles = useMemo(() => {
+    if (isManager) return ["employee", "sub_head", "department_head"];
     if (isCeo) return ["employee", "sub_head", "department_head", "manager"];
     return ALL_ROLES;
-  }, [isCeo]);
+  }, [isCeo, isManager]);
+
+  const selectableDepts = useMemo(() => {
+    return depts.filter((d) => {
+      if (!(d.is_active || String(d.id) === String(emp.department_id))) return false;
+      if (d.is_system || d.code === "MGMT" || d.code === "UNASSIGNED") {
+        return String(d.id) === String(emp.department_id);
+      }
+      if (isManager && callerSupervisedIds.length > 0 && !callerSupervisedIds.includes(d.id)) {
+        return false;
+      }
+      return true;
+    });
+  }, [depts, emp.department_id, isManager, callerSupervisedIds]);
+
+  const scopeDepts = useMemo(
+    () => depts.filter((d) => d.is_active && !d.is_system && d.code !== "MGMT" && d.code !== "UNASSIGNED"),
+    [depts],
+  );
 
   const [f, setF] = useState({
     job_title: emp.job_title ?? "",
@@ -198,14 +250,21 @@ function EditEmployee({ emp, depts, employees, isCeo, onClose, onDone }: { emp: 
     reports_to_id: emp.reports_to_id ? String(emp.reports_to_id) : "",
     status: emp.status === "on_leave" ? "on_leave" : "active",
   });
+  const [supervisedDeptIds, setSupervisedDeptIds] = useState<number[]>(emp.supervised_department_ids ?? []);
+
   const m = useMutation({
     mutationFn: async () => {
       const patch: Record<string, unknown> = { job_title: f.job_title || null, department_id: Number(f.department_id), status: f.status };
       // Only send roles when changed: a role change signs that user out so new permissions apply at once.
       if (f.role !== (emp.roles[0] ?? "employee")) patch.role_codes = [f.role];
+      if (!isManager && f.role === "manager") {
+        patch.supervised_department_ids = supervisedDeptIds;
+      }
       await api(`/employees/${emp.id}`, { method: "PATCH", body: patch });
       const newBoss = f.reports_to_id ? Number(f.reports_to_id) : null;
-      if (newBoss !== emp.reports_to_id) await api("/hierarchy/relationships", { body: { employee_id: emp.id, reports_to_id: newBoss } });
+      if (canManageHierarchy && newBoss !== emp.reports_to_id) {
+        await api("/hierarchy/relationships", { body: { employee_id: emp.id, reports_to_id: newBoss } });
+      }
     },
     onSuccess: onDone,
   });
@@ -218,7 +277,7 @@ function EditEmployee({ emp, depts, employees, isCeo, onClose, onDone }: { emp: 
         <Field label="Job title"><Input value={f.job_title} onChange={set("job_title")} /></Field>
         <Field label="Department">
           <Select value={f.department_id} onChange={set("department_id")}>
-            {depts.filter((d) => d.is_active || String(d.id) === f.department_id).map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+            {selectableDepts.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
           </Select>
         </Field>
         <Field label="Role">
@@ -226,18 +285,57 @@ function EditEmployee({ emp, depts, employees, isCeo, onClose, onDone }: { emp: 
             {[...new Set([...allowedRoles, f.role])].map((r) => <option key={r} value={r}>{r === "owner" ? "Founder" : r.replace("_", " ")}</option>)}
           </Select>
         </Field>
-        <Field label="Reports to">
-          <Select value={f.reports_to_id} onChange={set("reports_to_id")}>
-            <option value="">None (Top Level / Executive)</option>
-            {employees.filter((e) => e.id !== emp.id).map((e) => <option key={e.id} value={e.id}>{e.full_name}</option>)}
-          </Select>
-        </Field>
+        {canManageHierarchy && (
+          <Field label="Reports to">
+            <Select value={f.reports_to_id} onChange={set("reports_to_id")}>
+              <option value="">None (Top Level / Executive)</option>
+              {employees.filter((e) => e.id !== emp.id).map((e) => <option key={e.id} value={e.id}>{e.full_name}</option>)}
+            </Select>
+          </Field>
+        )}
         <Field label="Availability">
           <Select value={f.status} onChange={set("status")}>
             <option value="active">Active</option>
             <option value="on_leave">On leave</option>
           </Select>
         </Field>
+        {!isManager && f.role === "manager" && (
+          <div className="sm:col-span-2 lg:col-span-3 rounded-lg border border-indigo-200 bg-indigo-50/40 p-3">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-800">Departments Supervised by COO ({supervisedDeptIds.length} selected)</span>
+              <div className="flex gap-2 text-xs">
+                <button type="button" onClick={() => setSupervisedDeptIds(scopeDepts.map((d) => d.id))} className="text-indigo-700 hover:underline">Select all</button>
+                <span className="text-slate-300">|</span>
+                <button type="button" onClick={() => setSupervisedDeptIds([])} className="text-slate-600 hover:underline">Clear</button>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {scopeDepts.map((d) => {
+                const checked = supervisedDeptIds.includes(d.id);
+                return (
+                  <label
+                    key={d.id}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium cursor-pointer ${
+                      checked ? "bg-indigo-600 text-white border-indigo-600" : "bg-white text-slate-700 border-slate-200"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      className="sr-only"
+                      checked={checked}
+                      onChange={(e) =>
+                        setSupervisedDeptIds((prev) =>
+                          e.target.checked ? (prev.includes(d.id) ? prev : [...prev, d.id]) : prev.filter((id) => id !== d.id),
+                        )
+                      }
+                    />
+                    <span>{d.name}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
         <div className="flex items-end gap-2">
           <Button type="submit" disabled={m.isPending} className="bg-indigo-600 hover:bg-indigo-700 text-white">Save changes</Button>
           <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
@@ -249,37 +347,55 @@ function EditEmployee({ emp, depts, employees, isCeo, onClose, onDone }: { emp: 
 }
 
 export function CreateEmployee({ depts, employees, companies, isCeo, onDone }: { depts: Dept[]; employees: Employee[]; companies: Company[]; isCeo: boolean; onDone: () => void }) {
+  const { me } = useAuth();
+  const isOwner = Boolean(me?.roles?.includes("owner"));
+  const isAdmin = Boolean(me?.roles?.includes("admin"));
+  const isManager = Boolean(me?.roles?.includes("manager") && !isOwner && !isAdmin && !isCeo);
+  const callerSupervisedIds = me?.employee?.supervised_department_ids ?? [];
+
   const allowedRoles = useMemo(() => {
+    if (isManager) return ["employee", "sub_head", "department_head"];
     if (isCeo) return ["employee", "sub_head", "department_head", "manager"];
     return ALL_ROLES;
-  }, [isCeo]);
+  }, [isCeo, isManager]);
 
   const [f, setF] = useState({
     email: "", full_name: "", employee_code: "",
     company_id: companies.length > 0 ? String(companies[0].id) : "1",
     department_id: "", job_title: "", temp_password: "", role: "employee", reports_to_id: ""
   });
+  const [supervisedDeptIds, setSupervisedDeptIds] = useState<number[]>([]);
 
-  // Filter departments for chosen company
+  // Filter departments for chosen company (and caller's supervised scope when COO)
   const availableDepts = useMemo(() => {
     const cid = Number(f.company_id);
-    return depts.filter((d) => d.is_active && (!d.company_id || d.company_id === cid));
-  }, [depts, f.company_id]);
+    return depts.filter((d) => {
+      if (!d.is_active || d.is_system || d.code === "MGMT" || d.code === "UNASSIGNED") return false;
+      if (isManager && callerSupervisedIds.length > 0 && !callerSupervisedIds.includes(d.id)) return false;
+      if (!d.company_id && (!d.company_ids || d.company_ids.length === 0)) return true;
+      if (d.company_id === cid) return true;
+      return Array.isArray(d.company_ids) && d.company_ids.includes(cid);
+    });
+  }, [depts, f.company_id, isManager, callerSupervisedIds]);
 
   const m = useMutation({
     mutationFn: () =>
       api("/employees", {
         body: {
           email: f.email, full_name: f.full_name, employee_code: f.employee_code.trim() || undefined,
-          department_id: Number(f.department_id),
+          department_id: Number(f.department_id || supervisedDeptIds[0]),
           company_id: Number(f.company_id) || undefined,
           job_title: f.job_title || null, temp_password: f.temp_password, role_codes: [f.role],
           reports_to_id: f.reports_to_id ? Number(f.reports_to_id) : null,
+          supervised_department_ids: !isManager && f.role === "manager" ? supervisedDeptIds : undefined,
         },
       }),
     onSuccess: onDone,
   });
-  const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
+  const set = (k: keyof typeof f) => (e: { target: { value: string } }) => {
+    if (k === "company_id" || k === "role") setSupervisedDeptIds([]);
+    setF({ ...f, [k]: e.target.value });
+  };
   const submit = (e: FormEvent) => { e.preventDefault(); m.mutate(); };
   return (
     <Card className="mb-5 p-5 border-indigo-200 bg-indigo-50/20 shadow-sm">
@@ -298,7 +414,7 @@ export function CreateEmployee({ depts, employees, companies, isCeo, onDone }: {
           </Field>
         )}
         <Field label="Department">
-          <Select required value={f.department_id} onChange={set("department_id")}>
+          <Select required={f.role !== "manager" || supervisedDeptIds.length === 0} value={f.department_id} onChange={set("department_id")}>
             <option value="">Select department…</option>
             {availableDepts.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
           </Select>
@@ -309,6 +425,45 @@ export function CreateEmployee({ depts, employees, companies, isCeo, onDone }: {
             {allowedRoles.map((r) => <option key={r} value={r}>{r === "owner" ? "Founder" : r.replace("_", " ")}</option>)}
           </Select>
         </Field>
+        {!isManager && f.role === "manager" && (
+          <div className="sm:col-span-2 lg:col-span-3 rounded-lg border border-indigo-200 bg-white p-3">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-800">Departments Supervised by COO ({supervisedDeptIds.length} of {availableDepts.length} selected)</span>
+              {availableDepts.length > 0 && (
+                <div className="flex gap-2 text-xs">
+                  <button type="button" onClick={() => setSupervisedDeptIds(availableDepts.map((d) => d.id))} className="text-indigo-700 hover:underline">Select all</button>
+                  <span className="text-slate-300">|</span>
+                  <button type="button" onClick={() => setSupervisedDeptIds([])} className="text-slate-600 hover:underline">Clear</button>
+                </div>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {availableDepts.map((d) => {
+                const checked = supervisedDeptIds.includes(d.id);
+                return (
+                  <label
+                    key={d.id}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium cursor-pointer ${
+                      checked ? "bg-indigo-600 text-white border-indigo-600" : "bg-white text-slate-700 border-slate-200"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      className="sr-only"
+                      checked={checked}
+                      onChange={(e) =>
+                        setSupervisedDeptIds((prev) =>
+                          e.target.checked ? (prev.includes(d.id) ? prev : [...prev, d.id]) : prev.filter((id) => id !== d.id),
+                        )
+                      }
+                    />
+                    <span>{d.name}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
         <Field label="Reports to (Manager)">
           <Select value={f.reports_to_id} onChange={set("reports_to_id")}>
             <option value="">None (Top Level / Executive)</option>

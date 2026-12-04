@@ -21,7 +21,6 @@ from app.modules.org.models import (
     EmployeeCompany,
     ReportingRelationship,
     department_company_ids,
-    department_leaders,
     employee_company_ids,
 )
 from app.modules.rbac.models import Role, UserRole
@@ -248,10 +247,14 @@ def employee_dict(db: Session, e: Employee, assigner_emp: Employee | None = None
     cids = employee_company_ids(db, e)
     comp = db.get(Company, e.company_id) if getattr(e, "company_id", None) else None
     dept = db.get(Department, e.department_id) if getattr(e, "department_id", None) else None
+    from app.modules.org.models import ManagerDepartment
+
+    sup_ids = list(db.scalars(select(ManagerDepartment.department_id).where(ManagerDepartment.employee_id == e.id)))
     return {
         "id": e.id, "user_id": e.user_id, "employee_code": e.employee_code, "full_name": e.full_name,
         "email": u.email if u else None, "phone": e.phone, "job_title": e.job_title, "department_id": e.department_id,
         "department_name": dept.name if dept else None,
+        "supervised_department_ids": sup_ids,
         "company_id": getattr(e, "company_id", 1),
         "company_name": comp.name if comp else None,
         "company_ids": sorted(cids) if cids is not None else [],
@@ -295,6 +298,15 @@ def create_employee(db: Session, p: Principal, data: dict, request: Request) -> 
     p_cids = p.company_ids()
     if p_cids is not None and emp_company_id not in p_cids:
         raise Forbidden("You cannot create employees for companies outside your authorized scope")
+    if not any(r in p.roles for r in ("owner", "admin", "ceo")):
+        restricted = p.managed_department_ids()
+        if restricted is not None and dept.id not in restricted:
+            raise Forbidden("You can only create employees inside departments under your supervision")
+    sup_ids = None
+    if data.get("supervised_department_ids") is not None and "manager" in (data.get("role_codes") or []):
+        from app.modules.org import invites as _invites
+
+        sup_ids = _invites._validate_supervised_depts(db, data["supervised_department_ids"], emp_company_id)
     user = User(email=email, password_hash=hash_password(data["temp_password"]), must_change_password=True)
     db.add(user)
     db.flush()
@@ -306,6 +318,10 @@ def create_employee(db: Session, p: Principal, data: dict, request: Request) -> 
     db.add(emp)
     db.flush()
     _assign_roles(db, p, user, data.get("role_codes") or ["employee"])
+    if sup_ids is not None:
+        from app.modules.org import invites as _invites
+
+        _invites.sync_manager_departments(db, emp.id, sup_ids)
     if data.get("reports_to_id") is not None:
         set_manager(db, p, emp.id, data["reports_to_id"], request, audit_it=False)
     names = list(db.scalars(select(Role.name).join(UserRole, UserRole.role_id == Role.id).where(UserRole.user_id == user.id)))
@@ -348,7 +364,14 @@ def update_employee(db: Session, p: Principal, emp: Employee, data: dict, reques
         emp_cids = employee_company_ids(db, emp)
         if emp_cids is None or not any(cid in p_cids for cid in emp_cids):
             raise Forbidden("You cannot manage employees outside your authorized companies")
-    before = {k: getattr(emp, k) for k in data if k != "role_codes"}
+    before = {k: getattr(emp, k) for k in data if k not in ("role_codes", "supervised_department_ids")}
+    if not any(r in p.roles for r in ("owner", "admin", "ceo")):
+        restricted = p.managed_department_ids()
+        if restricted is not None:
+            if emp.department_id not in restricted:
+                raise Forbidden("You can only manage employees inside departments under your supervision")
+            if "department_id" in data and data["department_id"] not in restricted:
+                raise Forbidden("You cannot move employees outside departments under your supervision")
     if "department_id" in data:
         dept = db.get(Department, data["department_id"])
         if dept is None or not dept.is_active:
@@ -357,8 +380,15 @@ def update_employee(db: Session, p: Principal, emp: Employee, data: dict, reques
     if dept_changed and db.scalar(select(Department.id).where(Department.head_employee_id == emp.id)):
         raise Conflict("IS_DEPARTMENT_HEAD", "This person heads a department. Change the department head first.")
     for k, v in data.items():
-        if k != "role_codes":
+        if k not in ("role_codes", "supervised_department_ids"):
             setattr(emp, k, v)
+    if "supervised_department_ids" in data and data["supervised_department_ids"] is not None:
+        if not any(r in p.roles for r in ("owner", "admin", "ceo")):
+            raise Forbidden("Only Founder, CEO, or Admin can change supervised departments")
+        from app.modules.org import invites as _invites
+
+        clean_sup = _invites._validate_supervised_depts(db, data["supervised_department_ids"], getattr(emp, "company_id", 1) or 1)
+        _invites.sync_manager_departments(db, emp.id, clean_sup)
     if dept_changed:
         new_dept = db.get(Department, emp.department_id)
         if emp.status == PENDING and not new_dept.is_system:

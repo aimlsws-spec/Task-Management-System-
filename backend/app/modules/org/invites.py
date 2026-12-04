@@ -25,6 +25,46 @@ def norm(email: str) -> str:
     return email.strip().lower()
 
 
+def _validate_supervised_depts(db: Session, raw_ids: list[int] | None, cid: int) -> list[int]:
+    """Validate and deduplicate department IDs that a COO/Manager will supervise for a company."""
+    if not raw_ids:
+        return []
+    from app.modules.org.models import department_company_ids
+
+    clean: list[int] = []
+    seen: set[int] = set()
+    for raw in raw_ids:
+        did = int(raw)
+        if did in seen:
+            continue
+        dept = db.get(Department, did)
+        if dept is None or not dept.is_active or dept.is_system:
+            raise AppError("INVALID_DEPARTMENT", f"Department {did} not found or inactive", 422)
+        cids = department_company_ids(db, dept)
+        if cids is not None and cid not in cids:
+            raise Forbidden("One or more selected departments do not belong to this company")
+        seen.add(did)
+        clean.append(did)
+    return clean
+
+
+def sync_manager_departments(db: Session, emp_id: int, dept_ids: list[int]) -> None:
+    """Replace the supervised department list (`manager_departments`) for a COO/Manager employee."""
+    from app.modules.org.models import ManagerDepartment
+
+    db.query(ManagerDepartment).filter(ManagerDepartment.employee_id == emp_id).delete()
+    for did in dict.fromkeys(dept_ids):
+        db.add(ManagerDepartment(employee_id=emp_id, department_id=did))
+    db.flush()
+
+
+def _caller_restricted_depts(p: Principal) -> set[int] | None:
+    """Returns restricted department IDs for a COO/Manager with supervised departments; None for Founder/CEO/Admin."""
+    if any(r in p.roles for r in ("owner", "admin", "ceo")):
+        return None
+    return p.managed_department_ids()
+
+
 def invite_dict(db: Session, i: RoleInvite) -> dict:
     role = db.get(Role, i.role_id)
     cid = getattr(i, "company_id", 1)
@@ -35,6 +75,11 @@ def invite_dict(db: Session, i: RoleInvite) -> dict:
     pos = db.get(OrgPosition, pos_id) if pos_id else None
     rep_id = getattr(i, "reports_to_employee_id", None)
     rep = db.get(Employee, rep_id) if rep_id else None
+    sup_ids = list(getattr(i, "supervised_department_ids", None) or [])
+    sup_depts = []
+    if sup_ids:
+        by_id = {d.id: d for d in db.scalars(select(Department).where(Department.id.in_(sup_ids)))}
+        sup_depts = [{"id": d.id, "name": d.name, "code": d.code} for did in sup_ids if (d := by_id.get(did))]
     return {
         "id": i.id, "email": i.email, "role_code": role.code, "role_name": role.name,
         "post_name": getattr(i, "post_name", None) or (pos.title if pos else None) or role.name,
@@ -42,6 +87,8 @@ def invite_dict(db: Session, i: RoleInvite) -> dict:
         "company_name": co.name if co else None,
         "department_id": dept_id,
         "department_name": dept.name if dept else None,
+        "supervised_department_ids": sup_ids,
+        "supervised_departments": sup_depts,
         "position_id": pos_id,
         "position_title": pos.title if pos else None,
         "reports_to_employee_id": rep_id,
@@ -61,6 +108,9 @@ def list_invites(db: Session, p: Principal | None = None) -> list[dict]:
         if not ("admin" in p.roles or "owner" in p.roles):
             roles = set(db.scalars(select(Role.id).where(Role.rank < p.rank)))
             q = q.where(RoleInvite.role_id.in_(roles))
+        restricted = _caller_restricted_depts(p)
+        if restricted is not None:
+            q = q.where(RoleInvite.department_id.in_(restricted))
     return [invite_dict(db, i) for i in db.scalars(q)]
 
 
@@ -75,6 +125,7 @@ def create_invite(
     post_name: str | None = None,
     position_id: int | None = None,
     reports_to_employee_id: int | None = None,
+    supervised_department_ids: list[int] | None = None,
 ) -> RoleInvite:
     email = norm(email)
     cid = company_id or (p.employee.company_id if p.employee and getattr(p.employee, "company_id", None) else 1)
@@ -122,6 +173,15 @@ def create_invite(
         if dept.company_id is not None and dept.company_id != cid:
             raise Forbidden("The selected department does not belong to this company")
 
+    restricted_depts = _caller_restricted_depts(p)
+    if restricted_depts is not None:
+        if not dept or dept.id not in restricted_depts:
+            raise Forbidden("You can only send invitations for departments under your supervision")
+
+    clean_supervised: list[int] | None = None
+    if role.code == "manager" and supervised_department_ids is not None:
+        clean_supervised = _validate_supervised_depts(db, supervised_department_ids, cid)
+
     if reports_to_employee_id is not None:
         from app.modules.org.models import employee_company_ids
 
@@ -143,6 +203,7 @@ def create_invite(
         position_id=pos.id if pos else None,
         reports_to_employee_id=reports_to_employee_id,
         post_name=clean_post_name,
+        supervised_department_ids=clean_supervised,
     )
     db.add(inv)
     db.flush()
@@ -156,6 +217,8 @@ def create_invite(
             if not db.scalar(select(CompanyCEO.company_id).where(CompanyCEO.company_id == cid, CompanyCEO.user_id == user.id)):
                 db.add(CompanyCEO(company_id=cid, user_id=user.id, granted_by_user_id=p.user.id))
         existing_emp = db.scalar(select(Employee).where(Employee.user_id == user.id))
+        if existing_emp is not None and role.code == "manager" and clean_supervised:
+            sync_manager_departments(db, existing_emp.id, clean_supervised)
         if existing_emp is not None and pos is not None:
             from app.modules.org.positions import sync_assigned_position
 
@@ -229,6 +292,9 @@ def resend_invite(db: Session, p: Principal, invite_id: int, request: Request) -
         raise Forbidden("You cannot manage an invitation for a role at or above your own rank")
     if getattr(inv, "company_id", None) and not p.can_access_company(inv.company_id):
         raise Forbidden("You cannot manage invitations for this company")
+    restricted = _caller_restricted_depts(p)
+    if restricted is not None and getattr(inv, "department_id", None) not in restricted:
+        raise Forbidden("You can only manage invitations for departments under your supervision")
     if inv.claimed_at is not None:
         raise Conflict("INVITE_CLAIMED", "This person has already signed up")
     comp = db.get(Company, inv.company_id) if getattr(inv, "company_id", None) else None
@@ -256,6 +322,9 @@ def revoke_invite(db: Session, p: Principal, invite_id: int, request: Request) -
         raise Forbidden("You cannot manage an invitation for a role at or above your own rank")
     if getattr(inv, "company_id", None) and not p.can_access_company(inv.company_id):
         raise Forbidden("You cannot manage invitations for this company")
+    restricted = _caller_restricted_depts(p)
+    if restricted is not None and getattr(inv, "department_id", None) not in restricted:
+        raise Forbidden("You can only manage invitations for departments under your supervision")
     if inv.claimed_at is not None:
         raise Conflict("INVITE_CLAIMED", "This email has already signed up. Change the person's role under Employees.")
     audit.log(db, p.user.id, "ROLE_INVITE_REVOKED", "role_invite", inv.id, before={"email": inv.email}, request=request)
@@ -277,8 +346,8 @@ class _System:
 
 def apply_at_signup(db: Session, inv: RoleInvite, user: User, emp: Employee, request: Request | None) -> None:
     """Called inside sign-up, right after the account exists: swap the default Employee role for the invited one."""
-    from app.modules.org.service import set_manager, default_manager_id
-    from app.modules.org.models import EmployeeCompany, DepartmentHead
+    from app.modules.org.models import DepartmentHead, EmployeeCompany
+    from app.modules.org.service import default_manager_id, set_manager
 
     role = db.get(Role, inv.role_id)
     db.query(UserRole).filter(UserRole.user_id == user.id).delete()
@@ -375,5 +444,8 @@ def apply_at_signup(db: Session, inv: RoleInvite, user: User, emp: Employee, req
                         break
     elif explicit_boss_id is not None and explicit_boss_id != emp.id:
         set_manager(db, _System(inv.created_by), emp.id, explicit_boss_id, request, audit_it=False)  # type: ignore[arg-type]
+    sup_ids = list(getattr(inv, "supervised_department_ids", None) or [])
+    if role.code == "manager" and sup_ids:
+        sync_manager_departments(db, emp.id, [int(x) for x in sup_ids])
     db.flush()
-    audit.log(db, user.id, "ROLE_INVITE_CLAIMED", "role_invite", inv.id, after={"email": inv.email, "role": role.code, "company_id": cid, "department_id": dept_id}, request=request)
+    audit.log(db, user.id, "ROLE_INVITE_CLAIMED", "role_invite", inv.id, after={"email": inv.email, "role": role.code, "company_id": cid, "department_id": dept_id, "supervised_department_ids": sup_ids}, request=request)

@@ -12,7 +12,7 @@ export function Blockers() {
   const { me } = useAuth();
   const qc = useQueryClient();
   const [status, setStatus] = useState("");
-  const q = useQuery({ queryKey: ["blockers", status], queryFn: () => api<Page>(`/blockers${status ? `?status=${status}` : ""}`), refetchInterval: 5000 });
+  const q = useQuery({ queryKey: ["blockers", status], queryFn: () => api<Page>(`/blockers${status ? `?status=${status}` : ""}`), refetchInterval: 30_000, refetchIntervalInBackground: false });
   const changed = () => { for (const k of ["blockers", "task", "tasks", "dashboard"]) qc.invalidateQueries({ queryKey: [k] }); };
   return (
     <>

@@ -214,7 +214,7 @@ export function Dashboard() {
             </div>
 
             {/* Executive Operations Hub Cards */}
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className={`grid grid-cols-1 gap-4 sm:grid-cols-2 ${can("hierarchy.manage") || can("department.manage") ? "lg:grid-cols-4" : "lg:grid-cols-2"}`}>
               {/* Card 1: Employees & Roles */}
               <Card className="p-4 transition-all hover:border-indigo-300 hover:shadow-md bg-white border border-slate-200/80">
                 <div className="flex items-center justify-between">
@@ -254,60 +254,58 @@ export function Dashboard() {
               </Card>
 
               {/* Card 2: Org Hierarchy */}
-              <Card className="p-4 transition-all hover:border-purple-300 hover:shadow-md bg-white border border-slate-200/80">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Structure</span>
-                  <div className="rounded-lg bg-purple-50 p-2 text-purple-600">
-                    <Network size={18} />
+              {can("hierarchy.manage") && (
+                <Card className="p-4 transition-all hover:border-purple-300 hover:shadow-md bg-white border border-slate-200/80">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Structure</span>
+                    <div className="rounded-lg bg-purple-50 p-2 text-purple-600">
+                      <Network size={18} />
+                    </div>
                   </div>
-                </div>
-                <div className="mt-2 text-base font-bold text-slate-900">Org Hierarchy</div>
-                <p className="mt-1 text-xs text-slate-500">
-                  Interactive org tree, direct manager reporting lines, and cycle-free management.
-                </p>
-                <div className="mt-4 flex flex-wrap gap-2 pt-2 border-t border-slate-100">
-                  {can("hierarchy.manage") && (
+                  <div className="mt-2 text-base font-bold text-slate-900">Org Hierarchy</div>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Interactive org tree, direct manager reporting lines, and cycle-free management.
+                  </p>
+                  <div className="mt-4 flex flex-wrap gap-2 pt-2 border-t border-slate-100">
                     <Link
                       to="/hierarchy"
                       className="inline-flex items-center gap-1 text-xs font-semibold text-purple-600 hover:text-purple-800"
                     >
                       <Network size={13} /> Manage Hierarchy →
                     </Link>
-                  )}
-                </div>
-              </Card>
+                  </div>
+                </Card>
+              )}
 
               {/* Card 3: Departments & Leaders */}
-              <Card className="p-4 transition-all hover:border-emerald-300 hover:shadow-md bg-white border border-slate-200/80">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Departments</span>
-                  <div className="rounded-lg bg-emerald-50 p-2 text-emerald-600">
-                    <Building2 size={18} />
+              {can("department.manage") && (
+                <Card className="p-4 transition-all hover:border-emerald-300 hover:shadow-md bg-white border border-slate-200/80">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Departments</span>
+                    <div className="rounded-lg bg-emerald-50 p-2 text-emerald-600">
+                      <Building2 size={18} />
+                    </div>
                   </div>
-                </div>
-                <div className="mt-2 text-base font-bold text-slate-900">Departments & Heads</div>
-                <p className="mt-1 text-xs text-slate-500">
-                  Create departments and name Department Heads and SubHeads.
-                </p>
-                <div className="mt-4 flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
-                  {can("department.manage") && (
+                  <div className="mt-2 text-base font-bold text-slate-900">Departments & Heads</div>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Create departments and name Department Heads and SubHeads.
+                  </p>
+                  <div className="mt-4 flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
                     <Link
                       to="/departments?add=1"
                       className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 hover:text-emerald-800"
                     >
                       + Add Dept
                     </Link>
-                  )}
-                  {can("department.manage") && (
                     <Link
                       to="/departments"
                       className="inline-flex items-center gap-1 text-xs font-semibold text-slate-600 hover:text-slate-800 ml-auto"
                     >
                       Set Heads →
                     </Link>
-                  )}
-                </div>
-              </Card>
+                  </div>
+                </Card>
+              )}
 
               {/* Card 4: Multi-Company Operations (Owner) or Company Profile (CEO) */}
               <Card className="p-4 transition-all hover:border-amber-300 hover:shadow-md bg-white border border-slate-200/80">
@@ -341,6 +339,7 @@ export function Dashboard() {
             </div>
 
             {/* Live Organization Hierarchy & Team Management Card */}
+            {can("hierarchy.manage") && (
             <Card className="p-5 border-slate-200/90 bg-white shadow-sm space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
                 <div className="flex items-center gap-2.5">
@@ -429,6 +428,7 @@ export function Dashboard() {
                 onAddEmployeeClick={() => setShowAddEmployee(true)}
               />
             </Card>
+            )}
           </div>
         )}
       </div>
@@ -453,7 +453,8 @@ function RecentLeadershipActivity({ tz }: { tz?: string }) {
   const q = useQuery({
     queryKey: ["dashboard", "recent-activity"],
     queryFn: () => api<ActivityItem[]>("/reports/recent-activity", { params: { limit: 20 } }),
-    refetchInterval: 6000,
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
   });
   const items = q.data ?? [];
   return (
@@ -505,7 +506,7 @@ function RecentLeadershipActivity({ tz }: { tz?: string }) {
 function ReviewWaiting() {
   const { me } = useAuth();
   const nav = useNavigate();
-  const q = useQuery({ queryKey: ["tasks", "awaiting-my-review"], queryFn: () => api<TaskPage>("/tasks", { params: { awaiting_my_review: "true", page_size: 8 } }), refetchInterval: 6000 });
+  const q = useQuery({ queryKey: ["tasks", "awaiting-my-review"], queryFn: () => api<TaskPage>("/tasks", { params: { awaiting_my_review: "true", page_size: 8 } }), refetchInterval: 30_000, refetchIntervalInBackground: false });
   if (!q.data?.items.length) return null;
   const tz = me?.user.timezone;
   return (
@@ -638,7 +639,7 @@ function MyDay() {
   const nav = useNavigate();
   const { me } = useAuth();
   const tz = me?.user.timezone;
-  const open = useQuery({ queryKey: ["tasks", "mine", "open"], queryFn: () => api<TaskPage>("/tasks", { params: { mine: "true", open: "true", page_size: 50 } }), refetchInterval: 6000 });
+  const open = useQuery({ queryKey: ["tasks", "mine", "open"], queryFn: () => api<TaskPage>("/tasks", { params: { mine: "true", open: "true", page_size: 50 } }), refetchInterval: 30_000, refetchIntervalInBackground: false });
   const load = useQuery({ queryKey: ["workload", "me"], queryFn: () => api<Workload | null>("/me/workload") });
   const startWork = useMutation({ mutationFn: (id: number) => api(`/tasks/${id}/start`, { method: "POST" }), onSuccess: () => qc.invalidateQueries({ queryKey: ["tasks"] }) });
   const items = open.data?.items ?? [];

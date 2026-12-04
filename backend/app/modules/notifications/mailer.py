@@ -7,6 +7,7 @@ import smtplib
 from datetime import datetime, time, timedelta
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid, parseaddr
+from functools import lru_cache
 from pathlib import Path
 
 from sqlalchemy import select
@@ -51,6 +52,20 @@ IMMEDIATE_EVENTS = {
 }  # fmt: skip
 
 
+@lru_cache(maxsize=1)
+def _cached_logo_bytes() -> bytes | None:
+    static_logo = Path(__file__).resolve().parents[2] / "static" / "seawind-logo.png"
+    if not static_logo.exists():
+        static_logo = Path(__file__).resolve().parents[4] / "frontend" / "public" / "seawind-logo.png"
+    if not static_logo.exists():
+        return None
+    try:
+        return static_logo.read_bytes()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Could not read seawind-logo.png: %s", exc)
+        return None
+
+
 def attach_logo(msg: EmailMessage) -> None:
     """Attach the SeaWind logo inline as cid:seawind_logo so mail clients display it without broken image links."""
     html_part = msg.get_body("html")
@@ -62,13 +77,9 @@ def attach_logo(msg: EmailMessage) -> None:
         content = ""
     if "cid:seawind_logo" not in content:
         return
-
-    static_logo = Path(__file__).resolve().parents[2] / "static" / "seawind-logo.png"
-    if not static_logo.exists():
-        static_logo = Path(__file__).resolve().parents[4] / "frontend" / "public" / "seawind-logo.png"
-    if static_logo.exists():
+    data = _cached_logo_bytes()
+    if data:
         try:
-            data = static_logo.read_bytes()
             html_part.add_related(data, "image", "png", cid="<seawind_logo>", filename="seawind-logo.png")
         except Exception as exc:  # noqa: BLE001
             log.warning("Could not attach seawind-logo.png to email: %s", exc)
@@ -98,6 +109,33 @@ def build_message(row: EmailLog) -> EmailMessage:
     return msg
 
 
+def _open_smtp_client():
+    s = get_settings()
+    if s.smtp_security == "ssl":
+        client = smtplib.SMTP_SSL(s.smtp_host, s.smtp_port, timeout=8)
+    else:
+        client = smtplib.SMTP(s.smtp_host, s.smtp_port, timeout=8)
+    client.ehlo()
+    if s.smtp_security == "starttls":
+        client.starttls()
+        client.ehlo()
+    if s.smtp_user:
+        client.login(s.smtp_user, s.smtp_password)
+    return client
+
+
+def _close_smtp_client(client) -> None:
+    if client is None:
+        return
+    try:
+        client.quit()
+    except Exception:  # noqa: BLE001
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def send_message(msg: EmailMessage) -> str:
     """Deliver one message with the configured backend. Returns the backend name. Raises on failure."""
     s = get_settings()
@@ -106,24 +144,15 @@ def send_message(msg: EmailMessage) -> str:
         return "log"
     if s.email_backend != "smtp" or not s.smtp_host:
         raise RuntimeError("Email is not configured: set TMS_EMAIL_BACKEND=smtp and TMS_SMTP_HOST")
-    if s.smtp_security == "ssl":
-        client = smtplib.SMTP_SSL(s.smtp_host, s.smtp_port, timeout=20)
-    else:
-        client = smtplib.SMTP(s.smtp_host, s.smtp_port, timeout=20)
+    client = _open_smtp_client()
     try:
-        client.ehlo()
-        if s.smtp_security == "starttls":
-            client.starttls()
-            client.ehlo()
-        if s.smtp_user:
-            client.login(s.smtp_user, s.smtp_password)
         client.send_message(msg)
     finally:
-        try:
-            client.quit()
-        except Exception:  # noqa: BLE001
-            pass
+        _close_smtp_client(client)
     return "smtp"
+
+
+_DEFAULT_SEND_MESSAGE = send_message
 
 
 # ---------------------------------------------------------------- working-hours window
@@ -167,34 +196,56 @@ def dispatch_emails(db: Session, now: datetime | None = None, limit: int = 50) -
     now = now or clock.utcnow()
     out = {"sent": 0, "retry": 0, "failed": 0, "deferred": 0, "skipped": 0}
     rows = db.scalars(select(EmailLog).where(EmailLog.status == "queued", EmailLog.next_attempt_at <= now).order_by(EmailLog.id).limit(limit).with_for_update()).all()
+    if not rows:
+        return out
     window_open = in_send_window(db, now)
-    for row in rows:
-        if _stale(db, row):
-            row.status, row.last_error = "skipped", "No longer relevant (deadline changed or task finished)"
-            out["skipped"] += 1
-            continue
-        if real_mail_server() and is_reserved_recipient(row.to_email):  # never ask a real server to deliver to a fake address
-            row.status, row.last_error = "skipped", "Reserved test address (example.com, .local, .test ...): not sent through a real mail server"
-            out["skipped"] += 1
-            continue
-        if not window_open and not _goes_now(db, row):  # routine mail waits for working hours; the mail above does not
-            row.next_attempt_at = next_window_start(db, now)
-            out["deferred"] += 1
-            continue
-        try:
-            row.backend = send_message(build_message(row))
-            row.status, row.sent_at, row.last_error = "sent", now, None
-            out["sent"] += 1
-        except Exception as exc:  # noqa: BLE001
-            row.attempts += 1
-            row.last_error = f"{type(exc).__name__}: {exc}"[:1000]
-            if isinstance(exc, PERMANENT) or row.attempts >= MAX_ATTEMPTS:
-                row.status = "failed"
-                out["failed"] += 1
-                record_failure(db, "email", row.last_error, {"email_log_id": row.id, "to": row.to_email})
-            else:
-                row.next_attempt_at = now + timedelta(seconds=BACKOFF_SECONDS[min(row.attempts - 1, len(BACKOFF_SECONDS) - 1)])
-                out["retry"] += 1
-        db.commit()  # settle this email now: a run killed half-way never re-sends the ones already done
+    s = get_settings()
+    use_pooled_smtp = send_message is _DEFAULT_SEND_MESSAGE and s.email_backend == "smtp" and bool(s.smtp_host)
+    smtp_client = None
+    try:
+        for row in rows:
+            if _stale(db, row):
+                row.status, row.last_error = "skipped", "No longer relevant (deadline changed or task finished)"
+                out["skipped"] += 1
+                continue
+            if real_mail_server() and is_reserved_recipient(row.to_email):  # never ask a real server to deliver to a fake address
+                row.status, row.last_error = "skipped", "Reserved test address (example.com, .local, .test ...): not sent through a real mail server"
+                out["skipped"] += 1
+                continue
+            if not window_open and not _goes_now(db, row):  # routine mail waits for working hours; the mail above does not
+                row.next_attempt_at = next_window_start(db, now)
+                out["deferred"] += 1
+                continue
+            try:
+                msg = build_message(row)
+                if use_pooled_smtp:
+                    if smtp_client is None:
+                        smtp_client = _open_smtp_client()
+                    try:
+                        smtp_client.send_message(msg)
+                    except smtplib.SMTPServerDisconnected:
+                        _close_smtp_client(smtp_client)
+                        smtp_client = _open_smtp_client()
+                        smtp_client.send_message(msg)
+                    row.backend = "smtp"
+                else:
+                    row.backend = send_message(msg)
+                row.status, row.sent_at, row.last_error = "sent", now, None
+                out["sent"] += 1
+            except Exception as exc:  # noqa: BLE001
+                _close_smtp_client(smtp_client)
+                smtp_client = None
+                row.attempts += 1
+                row.last_error = f"{type(exc).__name__}: {exc}"[:1000]
+                if isinstance(exc, PERMANENT) or row.attempts >= MAX_ATTEMPTS:
+                    row.status = "failed"
+                    out["failed"] += 1
+                    record_failure(db, "email", row.last_error, {"email_log_id": row.id, "to": row.to_email})
+                else:
+                    row.next_attempt_at = now + timedelta(seconds=BACKOFF_SECONDS[min(row.attempts - 1, len(BACKOFF_SECONDS) - 1)])
+                    out["retry"] += 1
+            db.commit()  # settle this email now: a run killed half-way never re-sends the ones already done
+    finally:
+        _close_smtp_client(smtp_client)
     db.flush()
     return out

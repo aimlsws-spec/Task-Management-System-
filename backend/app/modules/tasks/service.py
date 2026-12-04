@@ -109,10 +109,23 @@ def visible_clause(p: Principal):
             )
         )
     )
-    direct_reports = Task.assignee_id.in_(
-        select(ReportingRelationship.employee_id).where(
-            ReportingRelationship.reports_to_id == me,
-            ReportingRelationship.effective_to.is_(None),
+    managed = p.managed_department_ids()
+    direct_reports = (
+        and_(
+            Task.department_id.in_(managed),
+            Task.assignee_id.in_(
+                select(ReportingRelationship.employee_id).where(
+                    ReportingRelationship.reports_to_id == me,
+                    ReportingRelationship.effective_to.is_(None),
+                )
+            ),
+        )
+        if managed is not None
+        else Task.assignee_id.in_(
+            select(ReportingRelationship.employee_id).where(
+                ReportingRelationship.reports_to_id == me,
+                ReportingRelationship.effective_to.is_(None),
+            )
         )
     )
     task_qa = Task.id.in_(select(TaskQAMember.task_id).where(TaskQAMember.employee_id == me))
@@ -1089,8 +1102,8 @@ def _workload_rows(db: Session, p: Principal, people: list[Employee]) -> list[di
     today = cal.utc_to_local(db, now).date()
     horizon_utc = cal.local_to_utc(db, datetime.combine(today + timedelta(days=7), time.min))
     working_days = [d for d in (today + timedelta(days=i) for i in range(7)) if cal.is_working_day(db, d)]
-    from app.modules.workcal.models import EmployeeLeave
     from app.modules.org import service as org_service
+    from app.modules.workcal.models import EmployeeLeave
 
     leaves = db.scalars(select(EmployeeLeave).where(EmployeeLeave.employee_id.in_(pid), EmployeeLeave.status == "approved",
                                                     EmployeeLeave.to_date >= today, EmployeeLeave.from_date <= today + timedelta(days=6))).all()  # fmt: skip

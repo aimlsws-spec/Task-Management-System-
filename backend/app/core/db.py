@@ -1,7 +1,7 @@
 from collections.abc import Iterator
 
 from fastapi import Depends
-from sqlalchemy import BigInteger, create_engine, event
+from sqlalchemy import BigInteger, create_engine
 from sqlalchemy.dialects import mysql
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.compiler import compiles
@@ -37,19 +37,14 @@ def make_engine(url: str) -> Engine:
     """MySQL 8 is the only supported database (project decision). No other engine is accepted."""
     if not url.startswith("mysql+pymysql://"):
         raise RuntimeError("Only MySQL is supported: TMS_DATABASE_URL must start with 'mysql+pymysql://'")
-    eng = create_engine(
+    return create_engine(
         url,
         pool_pre_ping=True,
-        pool_recycle=1800,
-        connect_args={"charset": MYSQL_CHARSET},
+        pool_recycle=900,
+        pool_size=3,
+        max_overflow=5,
+        connect_args={"charset": MYSQL_CHARSET, "collation": MYSQL_COLLATION, "connect_timeout": 5},
     )
-
-    @event.listens_for(eng, "connect")
-    def _set_utf8mb4_session(dbapi_connection, _connection_record) -> None:
-        with dbapi_connection.cursor() as cur:
-            cur.execute(f"SET NAMES {MYSQL_CHARSET} COLLATE {MYSQL_COLLATION}")
-
-    return eng
 
 
 engine = make_engine(get_settings().database_url)

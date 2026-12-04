@@ -9,7 +9,15 @@ from sqlalchemy.orm import Session
 
 from app.modules.org.models import Department, Employee
 from app.modules.rbac.models import Role, UserRole
-from app.modules.tasks.models import Project, ProjectHead, ProjectMember, ProjectQAMember, Task, TaskHead, TaskQAMember
+from app.modules.tasks.models import (
+    Project,
+    ProjectHead,
+    ProjectMember,
+    ProjectQAMember,
+    Task,
+    TaskHead,
+    TaskQAMember,
+)
 
 STAGE_ORDER = ("qa", "head", "leadership")
 
@@ -318,6 +326,22 @@ def loop_employee_ids(db: Session, t: Task) -> list[int]:
         for h in dl["heads"] + dl["sub_heads"]:
             if h:
                 ids.append(h)
+        # Keep COO / Manager(s) assigned to supervise this specific department in the loop
+        mgr_ids = list(
+            db.scalars(
+                select(org_models.ManagerDepartment.employee_id).where(
+                    org_models.ManagerDepartment.department_id == dept.id
+                )
+            )
+        )
+        for mid in mgr_ids:
+            if mid:
+                m_emp = db.get(Employee, mid)
+                if m_emp and m_emp.status != "inactive":
+                    m_cids = org_models.employee_company_ids(db, m_emp)
+                    t_cid = getattr(t, "company_id", None)
+                    if t_cid is None or m_cids is None or t_cid in m_cids:
+                        ids.append(mid)
     if t.project_id:
         pr = db.get(Project, t.project_id)
         if pr is not None:

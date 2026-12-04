@@ -34,7 +34,8 @@ export function TimeTracking() {
   const activeQ = useQuery({
     queryKey: ["time", "active"],
     queryFn: () => api<ActiveTimer>("/time/active"),
-    refetchInterval: 10_000,
+    refetchInterval: 45_000,
+    refetchIntervalInBackground: false,
   });
 
   const [tick, setTick] = useState(0);
@@ -50,7 +51,8 @@ export function TimeTracking() {
       api<DailySummaryResponse>("/time/daily-summary", {
         params: { target_date: targetDate, project_id: projectFilter || undefined },
       }),
-    refetchInterval: 15_000,
+    refetchInterval: 45_000,
+    refetchIntervalInBackground: false,
   });
 
   const myTasksQ = useQuery({

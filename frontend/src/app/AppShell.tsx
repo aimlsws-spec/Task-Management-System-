@@ -176,7 +176,8 @@ export function AppShell() {
     queryKey: ["time", "active"],
     queryFn: () => api<ActiveTimer>("/time/active"),
     enabled: showTimerBar,
-    refetchInterval: 15_000,
+    refetchInterval: 60_000,
+    refetchIntervalInBackground: false,
   });
   const activeTimer = activeTimerQ.data?.active ?? null;
   const [timerTick, setTimerTick] = useState(0);
@@ -185,8 +186,9 @@ export function AppShell() {
     if (!activeTimer) return;
     const tId = window.setInterval(() => setTimerTick((n) => n + 1), 1000);
     const hbId = window.setInterval(() => {
+      if (document.hidden) return;
       void api("/time/heartbeat", { method: "POST", body: {} }).catch(() => {});
-    }, 60_000);
+    }, 120_000);
     return () => {
       window.clearInterval(tId);
       window.clearInterval(hbId);

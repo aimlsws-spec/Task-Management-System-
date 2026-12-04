@@ -201,6 +201,7 @@ class EmployeeIn(Strict):
     temp_password: str = Field(max_length=200)
     role_codes: list[str] = Field(default_factory=lambda: ["employee"])
     reports_to_id: int | None = None
+    supervised_department_ids: list[int] | None = None
 
 
 class EmployeePatch(Strict):
@@ -213,6 +214,7 @@ class EmployeePatch(Strict):
     can_receive_tasks: bool | None = None
     status: str | None = Field(None, pattern=r"^(active|on_leave)$")
     role_codes: list[str] | None = None
+    supervised_department_ids: list[int] | None = None
 
 
 def _visible_employee(p: Principal, emp_id: int) -> Employee:
@@ -420,6 +422,7 @@ class RoleInviteIn(Strict):
     post_name: str | None = Field(None, max_length=100)
     position_id: int | None = None
     reports_to_employee_id: int | None = None
+    supervised_department_ids: list[int] | None = None
 
 
 @router.get("/role-invites")
@@ -442,6 +445,7 @@ def create_role_invite(body: RoleInviteIn, request: Request, p: Principal = Depe
             post_name=body.post_name,
             position_id=body.position_id,
             reports_to_employee_id=body.reports_to_employee_id,
+            supervised_department_ids=body.supervised_department_ids,
         ),
     )
 

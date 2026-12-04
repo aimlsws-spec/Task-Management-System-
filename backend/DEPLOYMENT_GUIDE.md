@@ -186,12 +186,14 @@ server {
 
 ## 6. Background Cron Job Setup (Reminders & Email Dispatch)
 
-The backend handles inline job kicking upon requests, but for reliable unattended reminders (including 3-hour before EOD notices when no users are active), add a cron job:
+The backend automatically delivers in-app notifications and queued emails immediately after mutations (`TMS_MAIL_AFTER_REQUEST=true`). To handle time-based reminders (24h/3h/2h before due, EOD overdue notices, escalation notices) without overloading shared cPanel Entry Processes or Disk I/O limits, schedule a single non-overlapping cron job every **5 minutes** (`*/5 * * * *`):
 
 ```bash
-# Run every minute
-* * * * * cd /var/www/tms-backend && /var/www/tms-backend/venv/bin/python app/jobs/run_once.py >> logs/cron.log 2>&1
+# Run every 5 minutes (low CloudLinux EP/IO footprint, built-in flock prevents overlaps)
+*/5 * * * * cd /var/www/tms-backend && /var/www/tms-backend/venv/bin/python app/jobs/run_once.py >> logs/cron.log 2>&1
 ```
+
+*(Never run `run_once.py` every minute with `--duration 50` on CloudLinux shared hosting, as spawning Python 1,440+ times/day can exhaust Entry Process and I/O limits.)*
 
 ---
 

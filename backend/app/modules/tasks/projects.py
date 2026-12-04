@@ -83,8 +83,27 @@ def can_view(db: Session, p: Principal, pr: Project) -> bool:
         if can_omit_deadline(p) or (me and me == getattr(pr, "owner_employee_id", None)):
             return True
         return bool(me and me in loop.deadline_head_ids_for_project(db, pr))
-    if p.has("project.manage") or me in (pr.assignee_id, pr.head_employee_id, getattr(pr, "sub_head_employee_id", None), pr.qa_employee_id) or me in loop.project_head_ids(db, pr) or me in team_ids(db, pr) or me in project_qa_ids(db, pr):
+    if (
+        is_leadership(p)
+        or me in (pr.assignee_id, pr.head_employee_id, getattr(pr, "sub_head_employee_id", None), pr.qa_employee_id, getattr(pr, "owner_employee_id", None))
+        or me in loop.project_head_ids(db, pr)
+        or me in team_ids(db, pr)
+        or me in project_qa_ids(db, pr)
+    ):
         return True
+    if p.has("project.manage"):
+        managed = p.managed_department_ids()
+        if managed is None:
+            return True
+        if pr.department_id and pr.department_id in managed:
+            return True
+        if pr.head_employee_id:
+            h_emp = db.get(Employee, pr.head_employee_id)
+            if h_emp and h_emp.department_id in managed:
+                return True
+        emp_ids = set(team_ids(db, pr)) | set(loop.project_head_ids(db, pr)) | set(project_qa_ids(db, pr))
+        if emp_ids and db.scalar(select(Employee.id).where(Employee.id.in_(emp_ids), Employee.department_id.in_(managed)).limit(1)) is not None:
+            return True
     return db.scalar(select(Task.id).where(Task.project_id == pr.id, or_(Task.assignee_id == me, Task.assigned_by_id == me)).limit(1)) is not None
 
 

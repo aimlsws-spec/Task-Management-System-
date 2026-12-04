@@ -37,7 +37,7 @@ export function ProjectDetail() {
   const nav = useNavigate();
   const { me } = useAuth();
   const isLeadership = Boolean(me?.roles.includes("owner") || me?.roles.includes("ceo"));
-  const q = useQuery({ queryKey: ["project", id], queryFn: () => api<Detail>(`/projects/${id}`), refetchInterval: 5000 });
+  const q = useQuery({ queryKey: ["project", id], queryFn: () => api<Detail>(`/projects/${id}`), refetchInterval: 25_000, refetchIntervalInBackground: false });
   const refresh = () => { qc.invalidateQueries({ queryKey: ["project", id] }); qc.invalidateQueries({ queryKey: ["projects"] }); qc.invalidateQueries({ queryKey: ["tasks"] }); qc.invalidateQueries({ queryKey: ["time"] }); };
   const [note, setNote] = useState("");
   const [projDueDate, setProjDueDate] = useState("");

@@ -31,7 +31,8 @@ export function Tasks() {
   });
   const tasks = useQuery({
     queryKey: ["tasks", sp.toString()],
-    refetchInterval: 6000,
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
     queryFn: () =>
       api<TaskPage>("/tasks", {
         params: { status: get("status"), priority: get("priority"), assignee_id: get("assignee_id"), company_id: get("company_id") || undefined, q: get("q"), page, page_size: 25,

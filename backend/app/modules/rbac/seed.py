@@ -11,7 +11,7 @@ from app.modules.rbac.models import Permission, Role, RolePermission
 log = logging.getLogger("tms.rbac")
 
 # Bump when the default matrix changes; system roles are then reset to the new defaults once.
-SEED_VERSION = 15  # v15: COO (manager) sees all company internal tasks, blockers, delays, reports, and dashboard overview
+SEED_VERSION = 17  # v17: scope manager (COO) permissions strictly to assigned/team departments
 
 # code -> (category, description)
 PERMISSIONS: dict[str, tuple[str, str]] = {
@@ -85,13 +85,9 @@ def _matrix() -> dict[str, dict[str, str]]:
     }
     mgmt_common = [c for c in _MGMT_TASK if c not in ("task.edit", "task.cancel")]
     manager = {c: "team" for c in mgmt_common}
-    manager["employee.manage"] = org
-    manager["department.manage"] = org
-    manager["hierarchy.manage"] = "team"
+    manager["employee.manage"] = "team"
     manager["task.edit"] = "team"
     manager["task.cancel"] = "team"
-    for view_perm in ("task.view", "time.view", "delay.view", "blocker.view", "report.view", "report.export", "dashboard.view"):
-        manager[view_perm] = org
     head = {c: "department" for c in mgmt_common}
     sub_head = {c: "department" for c in mgmt_common}
     employee = {

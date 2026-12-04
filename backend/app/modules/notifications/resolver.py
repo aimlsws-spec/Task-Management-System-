@@ -8,7 +8,13 @@ from sqlalchemy.orm import Session
 
 from app.modules.auth.models import User
 from app.modules.notifications.models import NotificationPreference, NotificationRule
-from app.modules.org.models import Department, Employee, ReportingRelationship
+from app.modules.org.models import (
+    Department,
+    Employee,
+    ManagerDepartment,
+    ReportingRelationship,
+    employee_company_ids,
+)
 from app.modules.rbac.models import Role, UserRole
 from app.modules.tasks import loop
 from app.modules.tasks.models import Task
@@ -71,6 +77,24 @@ def _resolve_task_company_id(db: Session, task: Task | None, payload: dict) -> i
     return payload.get("company_id") if isinstance(payload, dict) else None
 
 
+def _manager_dept_allowed(db: Session, uid: int, task: Task | None, payload: dict) -> bool:
+    """If a manager/COO is bound to specific supervised departments, only notify them for tasks/events in those departments."""
+    emp = db.scalar(select(Employee).where(Employee.user_id == uid))
+    if emp is None or emp.status == "inactive":
+        return False
+    comp_id = _resolve_task_company_id(db, task, payload)
+    if comp_id is not None:
+        emp_cids = employee_company_ids(db, emp)
+        if emp_cids is not None and comp_id not in emp_cids:
+            return False
+    managed = set(db.scalars(select(ManagerDepartment.department_id).where(ManagerDepartment.employee_id == emp.id)))
+    if not managed:
+        return True
+    after = payload.get("after") or {} if isinstance(payload, dict) else {}
+    dept_id = (task.department_id if task is not None else None) or after.get("department_id") or (payload.get("department_id") if isinstance(payload, dict) else None)
+    return dept_id is not None and int(dept_id) in managed
+
+
 def _selector_users(db: Session, selector: str, task: Task | None, actor_user_id: int | None, payload: dict) -> list[int]:
     kind, _, arg = selector.partition(":")
     if kind == "ACTOR":
@@ -120,6 +144,8 @@ def _selector_users(db: Session, selector: str, task: Task | None, actor_user_id
                 bound_emps = set(db.scalars(select(Employee.user_id).where(Employee.user_id.in_(all_role_uids), Employee.company_id.is_not(None))))
                 return [uid for uid in all_role_uids if uid not in bound_ceos and uid not in bound_emps]
             return all_role_uids
+        if arg == "manager":
+            return [uid for uid in _users_with_role(db, "manager") if _manager_dept_allowed(db, uid, task, payload)]
         return _users_with_role(db, arg)
     after = payload.get("after") or {}
     if kind == "COMPANY_CEO":
@@ -182,11 +208,22 @@ def _selector_users(db: Session, selector: str, task: Task | None, actor_user_id
         return [u for u in (_user_of(db, (payload.get("before") or {}).get("assignee_id")),) if u]
     chain = manager_chain(db, task.assignee_id)
     if kind == "DIRECT_MANAGER":
-        return [u for u in (_user_of(db, chain[0] if chain else None),) if u]
+        return [u for u in (_user_of(db, chain[0] if chain else None),) if u and _manager_dept_allowed(db, u, task, payload)]
     if kind == "MANAGER_CHAIN":
-        return [u for u in (_user_of(db, e) for e in chain) if u]
+        return [u for u in (_user_of(db, e) for e in chain) if u and _manager_dept_allowed(db, u, task, payload)]
     if kind == "ANCESTOR_ROLE":
-        return [u for u in (_user_of(db, e) for e in chain) if u and arg in role_codes(db, u)]
+        uids = [u for u in (_user_of(db, e) for e in chain) if u and arg in role_codes(db, u) and _manager_dept_allowed(db, u, task, payload)]
+        if arg == "manager" and task.department_id:
+            mgr_emp_ids = list(
+                db.scalars(select(ManagerDepartment.employee_id).where(ManagerDepartment.department_id == task.department_id))
+            )
+            for eid in mgr_emp_ids:
+                if eid == task.assignee_id:
+                    continue
+                u = _user_of(db, eid)
+                if u and u not in uids and "manager" in role_codes(db, u) and _manager_dept_allowed(db, u, task, payload):
+                    uids.append(u)
+        return uids
     if kind == "DEPARTMENT_HEAD":
         from app.modules.org.models import DepartmentHead
 

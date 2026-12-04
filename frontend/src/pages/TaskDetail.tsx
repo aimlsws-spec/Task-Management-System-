@@ -52,8 +52,8 @@ export function TaskDetail() {
   const [showManualTime, setShowManualTime] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const task = useQuery({ queryKey: ["task", id], queryFn: () => api<Task>(`/tasks/${id}`), refetchInterval: 5000 });
-  const timeline = useQuery({ queryKey: ["task", id, "timeline"], queryFn: () => api<Event[]>(`/tasks/${id}/timeline`), refetchInterval: 5000 });
+  const task = useQuery({ queryKey: ["task", id], queryFn: () => api<Task>(`/tasks/${id}`), refetchInterval: 25_000, refetchIntervalInBackground: false });
+  const timeline = useQuery({ queryKey: ["task", id, "timeline"], queryFn: () => api<Event[]>(`/tasks/${id}/timeline`), refetchInterval: 25_000, refetchIntervalInBackground: false });
   const t = task.data;
   const isOwner = Boolean(me?.roles.includes("owner") || (me as any)?.is_owner);
   const isLeadership = Boolean(me?.roles.includes("owner") || me?.roles.includes("ceo"));

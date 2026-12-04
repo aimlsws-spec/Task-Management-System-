@@ -64,6 +64,20 @@ class Principal:
     def scope(self, code: str) -> str | None:
         return self.permissions.get(code)
 
+    def managed_department_ids(self) -> set[int] | None:
+        """If this employee is explicitly bound to specific supervised departments via manager_departments, return their IDs; else None."""
+        if self.employee is None:
+            return None
+        key = "_managed_depts"
+        if key in self._cache:
+            return self._cache[key]
+        dept_ids = list(
+            self.db.scalars(select(ManagerDepartment.department_id).where(ManagerDepartment.employee_id == self.employee.id))
+        )
+        res = set(dept_ids) if dept_ids else None
+        self._cache[key] = res
+        return res
+
     def scope_employee_ids(self, code: str) -> set[int] | None:
         """None = organization-wide (no filter). Empty set = nothing visible."""
         scope = self.scope(code)
@@ -79,15 +93,16 @@ class Principal:
         if me is not None:
             ids.add(me.id)
             if scope == "team":
-                ids |= subtree_ids(self.db, me.id)
-                dept_ids = list(
-                    self.db.scalars(select(ManagerDepartment.department_id).where(ManagerDepartment.employee_id == me.id))
-                )
-                if dept_ids:
-                    ids |= set(self.db.scalars(select(Employee.id).where(Employee.department_id.in_(dept_ids))))
+                managed = self.managed_department_ids()
+                if managed is not None:
+                    # Strictly bound to assigned supervised departments (plus self).
+                    ids |= set(self.db.scalars(select(Employee.id).where(Employee.department_id.in_(managed))))
+                else:
+                    ids |= subtree_ids(self.db, me.id)
             elif scope == "department":
-                from app.modules.org.models import Department, DepartmentHead
                 from sqlalchemy import or_
+
+                from app.modules.org.models import Department, DepartmentHead
 
                 dept_ids = list(
                     self.db.scalars(

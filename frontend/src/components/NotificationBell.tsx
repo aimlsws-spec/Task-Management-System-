@@ -11,7 +11,7 @@ import {
 } from "@/lib/notificationSound";
 import { cn } from "@/lib/utils";
 
-const POLL_MS = 4_000; // unread-count poll: every 4 seconds
+const POLL_MS = 30_000; // unread-count poll: every 30 seconds (mutations invalidate immediately)
 
 export type Notice = { id: number; event_type: string; title: string; body: string; task_id: number | null; reasons: string[]; urgent: boolean; is_read: boolean; created_at: string };
 export type NoticePage = { items: Notice[]; total: number; unread: number };
@@ -37,13 +37,13 @@ export function NotificationBell() {
   const count = useQuery({
     queryKey: ["notifications", "count"],
     queryFn: () => api<{ unread: number }>("/notifications/unread-count"),
-    refetchInterval: (q) => (q.state.error instanceof ApiError && q.state.error.status === 401 ? false : q.state.error ? 60_000 : POLL_MS),
+    refetchInterval: (q) => (q.state.error instanceof ApiError && q.state.error.status === 401 ? false : q.state.error ? 120_000 : POLL_MS),
     refetchIntervalInBackground: false, // a hidden tab does not poll
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: false,
     refetchOnReconnect: true,
-    retry: (n, err) => !(err instanceof ApiError && err.status === 401) && n < 2,
+    retry: (n, err) => !(err instanceof ApiError && [0, 401, 429, 500, 502, 503, 504, 508].includes(err.status)) && n < 1,
   });
-  const latest = useQuery({ queryKey: ["notifications", "latest"], queryFn: () => api<NoticePage>("/notifications", { params: { page_size: 8 } }), enabled: open, staleTime: 0, refetchInterval: open ? 4_000 : false, refetchOnMount: "always" });
+  const latest = useQuery({ queryKey: ["notifications", "latest"], queryFn: () => api<NoticePage>("/notifications", { params: { page_size: 8 } }), enabled: open, staleTime: 0, refetchInterval: open ? 15_000 : false, refetchIntervalInBackground: false, refetchOnMount: "always" });
   const refresh = () => qc.invalidateQueries({ queryKey: ["notifications"] });
   const read = useMutation({ mutationFn: (id: number) => api(`/notifications/${id}/read`, { method: "PUT" }), onSuccess: refresh });
   const readAll = useMutation({ mutationFn: () => api("/notifications/read-all", { method: "POST" }), onSuccess: refresh });

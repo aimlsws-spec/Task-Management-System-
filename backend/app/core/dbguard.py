@@ -9,6 +9,7 @@ This runs INSIDE the CORS middleware (see main.py), so both answers are readable
 import logging
 import time
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 
 from fastapi import Request
@@ -27,6 +28,13 @@ def _config():
     cfg = Config()  # no ini file on purpose: env.py would otherwise reset the app's logging
     cfg.set_main_option("script_location", str(_BASE / "alembic"))
     return cfg
+
+
+@lru_cache(maxsize=1)
+def _expected_head() -> str | None:
+    from alembic.script import ScriptDirectory
+
+    return ScriptDirectory.from_config(_config()).get_current_head()
 
 
 def _current(db) -> str | None:
@@ -64,12 +72,10 @@ def check() -> tuple[bool, str]:
     if _state["message"] and now - _state["checked"] < 10:
         return False, _state["message"]
     try:
-        from alembic.script import ScriptDirectory
-
         from app.core.config import get_settings
         from app.core.db import SessionLocal
 
-        head = ScriptDirectory.from_config(_config()).get_current_head()
+        head = _expected_head()
         with SessionLocal() as db:
             current = _current(db)
         if current == head:
@@ -103,8 +109,6 @@ def reset() -> None:
 def live_health() -> tuple[int, dict]:
     """Perform an uncached live database connectivity ping, schema revision check, and runtime status report.
     Never returns hardcoded 'ok' when the database is unreachable or out of date."""
-    from alembic.script import ScriptDirectory
-
     from app.core.config import get_settings
     from app.core.db import SessionLocal
 
@@ -114,7 +118,7 @@ def live_health() -> tuple[int, dict]:
 
     expected_revision: str | None = None
     try:
-        expected_revision = ScriptDirectory.from_config(_config()).get_current_head()
+        expected_revision = _expected_head()
     except Exception as exc:  # noqa: BLE001
         log.warning("could not read alembic head: %s", exc)
 

@@ -36,12 +36,13 @@ from app.modules.rbac.policy import Principal
 router = APIRouter(prefix="/companies", tags=["companies"])
 
 
-def _logos_dir() -> Path:
+def _logos_dir(create: bool = False) -> Path:
     root = Path(get_settings().upload_dir)
     if not root.is_absolute():
         root = Path(__file__).resolve().parents[3] / root
     logos = root / "logos"
-    logos.mkdir(parents=True, exist_ok=True)
+    if create:
+        logos.mkdir(parents=True, exist_ok=True)
     return logos
 
 
@@ -189,7 +190,7 @@ async def upload_company_logo(file: UploadFile = File(...), p: Principal = Depen
     )
     p.db.flush()
     try:
-        with open(_logos_dir() / filename, "wb") as f:
+        with open(_logos_dir(create=True) / filename, "wb") as f:
             f.write(content)
     except OSError:
         pass
@@ -214,7 +215,7 @@ def get_company_logo(filename: str, db: Session = DB):
         raise NotFound("Logo")
     content_type, data = row
     try:
-        with open(path, "wb") as f:
+        with open(_logos_dir(create=True) / clean_fn, "wb") as f:
             f.write(data)
     except OSError:
         pass

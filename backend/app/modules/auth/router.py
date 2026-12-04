@@ -260,7 +260,7 @@ def update_email(body: UpdateEmailIn, request: Request, p: Principal = Depends(g
 
 def _team_info(db, e) -> dict:
     """Who my department and head are (shown on the employee dashboard). Names only: no scope-sensitive data."""
-    from app.modules.org.models import Department, Employee
+    from app.modules.org.models import Department, Employee, ManagerDepartment
     from app.modules.org.service import current_manager_id
 
     dept = db.get(Department, e.department_id)
@@ -268,12 +268,19 @@ def _team_info(db, e) -> dict:
     sub_head = db.get(Employee, getattr(dept, "sub_head_employee_id", None)) if dept is not None and getattr(dept, "sub_head_employee_id", None) else None
     boss = db.get(Employee, current_manager_id(db, e.id)) if current_manager_id(db, e.id) else None
     qa = db.get(Employee, dept.qa_employee_id) if dept is not None and dept.qa_employee_id else None
+    sup_ids = list(db.scalars(select(ManagerDepartment.department_id).where(ManagerDepartment.employee_id == e.id)))
+    sup_depts = []
+    if sup_ids:
+        by_id = {d.id: d for d in db.scalars(select(Department).where(Department.id.in_(sup_ids)))}
+        sup_depts = [{"id": d.id, "name": d.name, "code": d.code} for did in sup_ids if (d := by_id.get(did))]
     return {
         "department": dept.name if dept else None,
         "head": {"id": head.id, "full_name": head.full_name} if head and head.id != e.id else None,
         "sub_head": {"id": sub_head.id, "full_name": sub_head.full_name} if sub_head and sub_head.id != e.id else None,
         "reports_to": {"id": boss.id, "full_name": boss.full_name} if boss else None,
         "qa": {"id": qa.id, "full_name": qa.full_name} if qa and qa.id != e.id else None,
+        "supervised_department_ids": sup_ids,
+        "supervised_departments": sup_depts,
     }
 
 

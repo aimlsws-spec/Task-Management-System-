@@ -61,15 +61,9 @@ def create_app() -> FastAPI:
         if path.startswith("/api") and not path.startswith("/api/v1/companies/logos/"):
             response.headers["Cache-Control"] = "no-store"
         if (s.mail_after_request or s.env != "test") and response.status_code < 400 and path.startswith("/api/v1"):
-            should_kick = False
             is_auth_noise = path.startswith("/api/v1/auth") and path not in ("/api/v1/auth/signup", "/api/v1/auth/founder-signup")
-            if request.method in ("POST", "PUT", "PATCH", "DELETE") and not is_auth_noise and not path.startswith("/api/v1/notifications"):
-                should_kick = True
-            elif request.method == "GET" and not path.startswith("/api/v1/auth"):
-                from app.jobs.kick import should_scan
-                if should_scan():
-                    should_kick = True
-            if should_kick:
+            is_noisy_mutation = path.startswith("/api/v1/notifications") or path.startswith("/api/v1/time/heartbeat")
+            if request.method in ("POST", "PUT", "PATCH", "DELETE") and not is_auth_noise and not is_noisy_mutation:
                 from starlette.background import BackgroundTask
 
                 from app.jobs.kick import kick

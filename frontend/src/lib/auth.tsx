@@ -6,6 +6,8 @@ export type Me = {
   user: { id: number; email: string; timezone: string; must_change_password: boolean };
   employee: { id: number; employee_code: string; full_name: string; job_title: string | null; department_id: number; status: string;
     company_id?: number; company_name?: string | null;
+    supervised_department_ids?: number[];
+    supervised_departments?: { id: number; name: string; code: string }[];
     department?: string | null; head?: { id: number; full_name: string } | null; reports_to?: { id: number; full_name: string } | null; qa?: { id: number; full_name: string } | null } | null;
   roles: string[];
   rank: number;

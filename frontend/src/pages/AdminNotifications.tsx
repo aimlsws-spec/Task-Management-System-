@@ -33,7 +33,7 @@ export function AdminNotifications() {
 
 function Jobs() {
   const qc = useQueryClient();
-  const status = useQuery({ queryKey: ["admin", "jobs", "status"], queryFn: () => api<Status>("/admin/jobs/status"), refetchInterval: 10_000 });
+  const status = useQuery({ queryKey: ["admin", "jobs", "status"], queryFn: () => api<Status>("/admin/jobs/status"), refetchInterval: 30_000, refetchIntervalInBackground: false });
   const fails = useQuery({ queryKey: ["admin", "jobs", "failures"], queryFn: () => api<Failure[]>("/admin/jobs/failures") });
   const run = useMutation({ mutationFn: () => api("/admin/jobs/run-now", { method: "POST" }), onSuccess: () => qc.invalidateQueries({ queryKey: ["admin"] }) });
   const s = status.data;
